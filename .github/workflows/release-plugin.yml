@@ -107,6 +107,7 @@ jobs:
           NOTES="Gode official plugin **${PLUGIN_NAME}** (\`${PLUGIN_ID}\`) v${VERSION}. All platform archives are SHA-256 verified automatically by Gode Marketplace."
           if gh release view "$RELEASE_TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --repo "$REPO" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$REPO" --draft=false --title "${PLUGIN_NAME} v${VERSION}" --notes "$NOTES"
           else
             gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
               --repo "$REPO" \
