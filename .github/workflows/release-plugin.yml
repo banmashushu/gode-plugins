@@ -42,7 +42,6 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == "push" ]]; then
-            # Tag format: <slug>-v<X.Y.Z> -> matches plugins/gode.<slug> or plugins/<slug>
             if [[ ! "$REF_NAME" =~ ^([a-z0-9._-]+)-v([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
               echo "::error::Tag must match <slug>-v<X.Y.Z>, got: $REF_NAME" >&2
               exit 1
@@ -54,7 +53,7 @@ jobs:
             elif [[ -d "plugins/${SLUG}" ]]; then
               PLUGIN_DIR="plugins/${SLUG}"
             else
-              echo "::error::No plugin directory found for slug '${SLUG}' (checked plugins/gode.${SLUG} and plugins/${SLUG})" >&2
+              echo "::error::No plugin directory found for slug '${SLUG}'" >&2
               exit 1
             fi
           else
@@ -105,15 +104,14 @@ jobs:
         run: |
           set -euo pipefail
           ASSETS=(dist/plugin-release/*.tar.gz dist/plugin-release/*.zip dist/plugin-release/SHA256SUMS.txt)
+          NOTES="Gode official plugin **${PLUGIN_NAME}** (\`${PLUGIN_ID}\`) v${VERSION}. All platform archives are SHA-256 verified automatically by Gode Marketplace."
           if gh release view "$RELEASE_TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --repo "$REPO" --clobber
           else
             gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
               --repo "$REPO" \
               --title "${PLUGIN_NAME} v${VERSION}" \
-              --notes "Gode official plugin **${PLUGIN_NAME}** (\`${PLUGIN_ID}\`) v${VERSION}.
-
-All platform archives are SHA-256 verified automatically by Gode Marketplace."
+              --notes "$NOTES"
           fi
 
       - name: Merge & push updated index.json to main
@@ -123,47 +121,10 @@ All platform archives are SHA-256 verified automatically by Gode Marketplace."
         run: |
           set -euo pipefail
           cp dist/plugin-release/index.json /tmp/plugin-entry-index.json
+          cp scripts/merge-index.py /tmp/merge-index.py
           git fetch origin main
           git checkout -B main origin/main
-          python3 - /tmp/plugin-entry-index.json index.json <<'PY'
-          import json, os, sys
-          entry_doc = json.load(open(sys.argv[1], encoding="utf-8"))
-          target_path = sys.argv[2]
-          new_plugin = entry_doc["plugins"][0]
-          new_ver = new_plugin["versions"][0]
-          now_iso = entry_doc["generatedAt"]
-
-          def semver_key(v):
-              v = (v or "").lstrip("v")
-              main, _, pre = v.partition("-")
-              parts = [int(x) if x.isdigit() else 0 for x in (main.split(".") + ["0", "0", "0"])[:3]]
-              return (parts[0], parts[1], parts[2], 1 if not pre else 0, pre)
-
-          if os.path.exists(target_path):
-              merged = json.load(open(target_path, encoding="utf-8"))
-          else:
-              merged = {"schemaVersion": 1, "generatedAt": now_iso, "plugins": []}
-          merged["schemaVersion"] = 1
-          merged["generatedAt"] = now_iso
-          plugins = merged.get("plugins") or []
-          found = next((p for p in plugins if p.get("id") == new_plugin["id"]), None)
-          if found is None:
-              plugins.append(new_plugin)
-          else:
-              for k in ("name", "publisher", "category", "tags", "summary", "homepage", "readmeUrl"):
-                  if k in new_plugin:
-                      found[k] = new_plugin[k]
-              vers = [v for v in (found.get("versions") or []) if v.get("version") != new_ver["version"]]
-              vers.append(new_ver)
-              vers.sort(key=lambda x: semver_key(x.get("version", "")), reverse=True)
-              found["versions"] = vers
-              found["latest"] = vers[0]["version"]
-          plugins.sort(key=lambda x: (x.get("id") or "").lower())
-          merged["plugins"] = plugins
-          with open(target_path, "w", encoding="utf-8") as f:
-              json.dump(merged, f, indent=2, ensure_ascii=False)
-              f.write("\n")
-          PY
+          python3 /tmp/merge-index.py /tmp/plugin-entry-index.json index.json
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add index.json
