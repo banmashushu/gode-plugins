@@ -1,0 +1,65 @@
+{
+  "id": "gode.atlassian",
+  "name": "Atlassian Cloud (Confluence & Jira)",
+  "publisher": "banmashushu",
+  "category": "collaboration",
+  "tags": [
+    "jira",
+    "confluence",
+    "atlassian",
+    "workflow",
+    "mcp"
+  ],
+  "summary": "在 Gode 内阅读 Confluence Cloud 技术文档、管理 Jira Cloud 工单，并一键建分支/Worktree 交给 AI 执行与自动跑测。",
+  "homepage": "https://github.com/banmashushu/gode-plugins",
+  "latest": "0.1.0",
+  "versions": [
+    {
+      "version": "0.1.0",
+      "minGodeVersion": ">=0.6.13",
+      "protocolVersion": 1,
+      "permissions": [
+        "network:https://*.atlassian.net",
+        "network:https://auth.atlassian.com",
+        "network:https://api.atlassian.com",
+        "network:https://*.workers.dev",
+        "secrets:read-write",
+        "workspace:read",
+        "ai:invoke",
+        "workflow:run",
+        "mcp:register"
+      ],
+      "artifacts": {
+        "darwin-arm64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.1.0/gode-plugin-atlassian_0.1.0_darwin-arm64.tar.gz",
+          "sha256": "fbc7968bfdd923f5ef9da6a8909bcd4aeef101c9bf0543501b8efb54b50c4631",
+          "size": 2767603
+        },
+        "darwin-amd64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.1.0/gode-plugin-atlassian_0.1.0_darwin-amd64.tar.gz",
+          "sha256": "b9a055e24073617cd706de2c70a19e95506272d5bb62235aa1be0e833b8f9028",
+          "size": 2962307
+        },
+        "linux-amd64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.1.0/gode-plugin-atlassian_0.1.0_linux-amd64.tar.gz",
+          "sha256": "bf4b3afd232634f2e2bc70dd3c6ec71c443b343c4dadffe41fa24896aa6f716d",
+          "size": 2913334
+        },
+        "linux-arm64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.1.0/gode-plugin-atlassian_0.1.0_linux-arm64.tar.gz",
+          "sha256": "c970a98a173b67774544833bc4a92a433dc6da44656e755a29adf5803786e506",
+          "size": 2662270
+        },
+        "windows-amd64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.1.0/gode-plugin-atlassian_0.1.0_windows-amd64.zip",
+          "sha256": "e88e4c3a047db8df9450ea2e41e6738e3536f3ee7b5601a22ea9530fa4481f28",
+          "size": 2961297
+        }
+      }
+    }
+  ],
+  "readmeUrl": "https://raw.githubusercontent.com/banmashushu/gode-plugins/main/plugins/gode.atlassian/README.md",
+  "owners": [
+    "banmashushu"
+  ]
+}

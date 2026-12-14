@@ -115,7 +115,7 @@ jobs:
               --notes "$NOTES"
           fi
 
-      - name: Merge & push updated index.json to main
+      - name: Merge registry shard & rebuild index.json on main
         env:
           PLUGIN_ID: ${{ steps.meta.outputs.plugin_id }}
           VERSION: ${{ steps.meta.outputs.version }}
@@ -123,12 +123,13 @@ jobs:
           set -euo pipefail
           cp dist/plugin-release/index.json /tmp/plugin-entry-index.json
           cp scripts/merge-index.py /tmp/merge-index.py
+          cp scripts/build-index.py /tmp/build-index.py
           git fetch origin main
           git checkout -B main origin/main
-          python3 /tmp/merge-index.py /tmp/plugin-entry-index.json index.json
+          python3 /tmp/merge-index.py /tmp/plugin-entry-index.json registry
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add index.json
+          git add "registry/${PLUGIN_ID}.json" index.json
           if ! git diff --cached --quiet; then
             git commit -m "chore(registry): publish ${PLUGIN_ID} v${VERSION} [skip ci]"
             git push origin main

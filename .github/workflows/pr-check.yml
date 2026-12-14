@@ -1,0 +1,71 @@
+name: PR Plugin Check
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate-pr:
+    name: Validate Plugin PR (Schema, SHA-256, Manifest & Build)
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: auto
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch base branch
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: git fetch origin "${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+
+      - name: Validate registry shards, ownership, SHA-256 & archive manifests
+        env:
+          BASE_REF: origin/${{ github.base_ref }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          python3 scripts/validate-pr.py \
+            --base-ref "$BASE_REF" \
+            --pr-author "$PR_AUTHOR" \
+            --repo-owner "$REPO_OWNER" \
+            --verify-downloads \
+            --summary-file "$GITHUB_STEP_SUMMARY" \
+            --changed-plugins-out /tmp/changed-plugins.txt
+
+      - name: Setup Go (for source plugin checks)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Format, vet, race-test & 5-platform cross-build changed source plugins
+        run: |
+          set -euo pipefail
+          if [[ ! -s /tmp/changed-plugins.txt ]]; then
+            echo "No hosted source plugin directories changed; verifying existing Go packages..."
+            go test -race -count=1 ./pkg/...
+            exit 0
+          fi
+          while IFS= read -r pdir; do
+            [[ -z "$pdir" ]] && continue
+            echo "==> Checking hosted source plugin: $pdir"
+            UNFMT="$(gofmt -l "$pdir")"
+            if [[ -n "$UNFMT" ]]; then
+              echo "::error::Unformatted Go files in $pdir: $UNFMT" >&2
+              exit 1
+            fi
+            go vet "./${pdir}/..."
+            go test -race -count=1 "./${pdir}/..."
+            for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64; do
+              GOOS="${target%/*}"
+              GOARCH="${target#*/}"
+              echo "  -> cross-building ${pdir} for ${GOOS}/${GOARCH}..."
+              CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -o /dev/null "./${pdir}"
+            done
+          done < /tmp/changed-plugins.txt

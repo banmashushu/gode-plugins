@@ -1,0 +1,40 @@
+name: Sync Marketplace Index
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "registry/*.json"
+      - "scripts/build-index.py"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-marketplace-index
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Aggregate registry/*.json -> index.json
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Rebuild index.json
+        run: python3 scripts/build-index.py
+
+      - name: Commit & push index.json if changed
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(registry): sync index.json from registry shards [skip ci]"
+            git push origin main
+          else
+            echo "index.json is already up to date."
+          fi
