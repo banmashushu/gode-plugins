@@ -191,3 +191,27 @@ func TestOAuth3LOLoginAutoRefreshAndMediaGateway(t *testing.T) {
 		t.Fatal("expected client to be unconfigured after oauthLogout")
 	}
 }
+
+func TestOAuthProxyOnRestoreAndConfigChange(t *testing.T) {
+	t.Setenv("GODE_ATLASSIAN_OAUTH_PROXY_URL", " https://team.example.test/proxy/ ")
+	p := NewAtlassianPlugin()
+	ctx := context.Background()
+	if _, err := p.Initialize(ctx, godeplugin.InitParams{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct{ setting, want string }{
+		{"", "https://team.example.test/proxy"},
+		{"https://explicit.example.test/", "https://explicit.example.test"},
+		{" ", "https://team.example.test/proxy"},
+	} {
+		if tt.setting != "" {
+			if err := p.ConfigChanged(ctx, godeplugin.ConfigChangedParams{Config: map[string]string{"oauthProxyURL": tt.setting}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cl, _, _ := p.getClient()
+		if cl.OAuthProxyURL != tt.want || p.effectiveOAuthProxyURL() != tt.want {
+			t.Errorf("setting %q: login %q, refresh %q, want both %q", tt.setting, p.effectiveOAuthProxyURL(), cl.OAuthProxyURL, tt.want)
+		}
+	}
+}

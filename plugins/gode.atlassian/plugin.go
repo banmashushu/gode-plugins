@@ -29,6 +29,7 @@ type AtlassianPlugin struct {
 	cloudID           string
 	defaultJQL        string
 	spaceKey          string
+	workloadConfig    workloadConfig
 	locale            string
 	account           string
 	oauthProxyURL     string
@@ -160,12 +161,9 @@ func (p *AtlassianPlugin) applyConfig(cfg, sec map[string]string) {
 		p.defaultJQL = defaultJiraJQL
 	}
 	p.spaceKey = strings.TrimSpace(cfg["confluenceSpaceKey"])
+	p.workloadConfig = parseWorkloadConfig(cfg)
 
 	if mode == AuthModeOAuth2 {
-		effectiveProxy := proxyURL
-		if effectiveProxy == "" {
-			effectiveProxy = DefaultOAuthProxyURL
-		}
 		p.client = NewOAuthCloudClient(OAuthClientOptions{
 			SiteURL:      site,
 			CloudID:      cloudID,
@@ -173,7 +171,7 @@ func (p *AtlassianPlugin) applyConfig(cfg, sec map[string]string) {
 			AccessToken:  accToken,
 			RefreshToken: refToken,
 			ExpiresAt:    expiresAt,
-			ProxyURL:     effectiveProxy,
+			ProxyURL:     resolveOAuthProxyURL(proxyURL),
 			ClientID:     clientID,
 			ClientSecret: clientSecret,
 			OnRefreshed:  p.onOAuthTokensRefreshed,
@@ -222,7 +220,7 @@ func (p *AtlassianPlugin) Initialize(_ context.Context, params godeplugin.InitPa
 	}
 	return godeplugin.InitResult{
 		Name:            "Atlassian Cloud (Confluence & Jira)",
-		Version:         "0.1.0",
+		Version:         "0.2.0",
 		ProtocolVersion: godeplugin.ProtocolVersion,
 		StatusText:      status,
 		Connected:       connected,

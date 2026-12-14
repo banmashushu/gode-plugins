@@ -1,9 +1,9 @@
 {
   "id": "gode.atlassian",
   "name": "Atlassian Cloud (Confluence & Jira)",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "banmashushu",
-  "description": "在 Gode 内阅读 Confluence Cloud 技术文档、管理 Jira Cloud 工单，并一键建分支/Worktree 交给 AI 执行与自动跑测。",
+  "description": "在 Gode 内查看个人排期、管理 Jira 工时与改动历史，查找 Confluence 技术方案，并交给 AI 执行与跑测。",
   "category": "collaboration",
   "tags": [
     "jira",
@@ -60,6 +60,11 @@
       {
         "id": "atlassian.oauthLogout",
         "title": "Atlassian: 退出 OAuth 登录",
+        "category": "Atlassian"
+      },
+      {
+        "id": "atlassian.workload",
+        "title": "Atlassian: 我的工时与任务",
         "category": "Atlassian"
       },
       {
@@ -166,6 +171,37 @@
         "type": "string",
         "placeholder": "例如 ENG 或 ARCH",
         "description": "留空则列出全部可访问空间"
+      },
+      {
+        "key": "workloadIssueTypes",
+        "label": "我的工时 · 任务范围",
+        "type": "enum",
+        "default": "subtasks",
+        "options": [
+          "subtasks",
+          "all"
+        ],
+        "description": "默认只统计指派给我的子任务。选 all 会纳入所有指派给我的工单，父子工单同时估时可能重复计算。"
+      },
+      {
+        "key": "workloadStartField",
+        "label": "Jira 开始日期字段 ID",
+        "type": "string",
+        "default": "10015",
+        "description": "例如 customfield_10015 填 10015。截止日期取 Jira 的 duedate。"
+      },
+      {
+        "key": "workloadHoursPerDay",
+        "label": "每个工作日的可用小时数",
+        "type": "string",
+        "default": "8"
+      },
+      {
+        "key": "workloadCalendar",
+        "label": "工作日历调整（可选）",
+        "type": "string",
+        "placeholder": "2027-01-02=8,2027-01-04=4",
+        "description": "默认周末和元旦休息，其他工作日按上方工时计算。按日期设置可用小时数，0 表示休息，多个日期用逗号分隔。"
       }
     ]
   }

@@ -58,7 +58,8 @@ type CloudClient struct {
 	refreshToken string
 	expiresAt    time.Time
 
-	HTTP *http.Client
+	HTTP      *http.Client
+	documents contextDocuments
 }
 
 func normalizeSiteURL(siteURL string) string {
@@ -436,7 +437,13 @@ type JiraIssue struct {
 	Fields struct {
 		Summary     string          `json:"summary"`
 		Description json.RawMessage `json:"description"`
-		Status      struct {
+		Parent      *struct {
+			Key    string `json:"key"`
+			Fields struct {
+				Summary string `json:"summary"`
+			} `json:"fields"`
+		} `json:"parent"`
+		Status struct {
 			Name           string `json:"name"`
 			StatusCategory struct {
 				Key  string `json:"key"`
@@ -456,7 +463,11 @@ type JiraIssue struct {
 		Comment  *struct {
 			Comments []JiraComment `json:"comments"`
 		} `json:"comment"`
-		Attachment []JiraAttachment `json:"attachment"`
+		Attachment           []JiraAttachment `json:"attachment"`
+		TimeTracking         JiraTimeTracking `json:"timetracking"`
+		TimeOriginalEstimate *int64           `json:"timeoriginalestimate"`
+		TimeEstimate         *int64           `json:"timeestimate"`
+		TimeSpent            *int64           `json:"timespent"`
 	} `json:"fields"`
 }
 
@@ -513,7 +524,7 @@ func (c *CloudClient) SearchJira(ctx context.Context, jql string, maxResults int
 }
 
 func (c *CloudClient) GetJiraIssue(ctx context.Context, key string) (JiraIssue, error) {
-	fields := "summary,description,status,priority,assignee,reporter,issuetype,labels,comment,attachment,updated"
+	fields := "summary,description,parent,status,priority,assignee,reporter,issuetype,labels,comment,attachment,updated," + jiraTimeFields
 	var issue JiraIssue
 	err := c.doJSON(ctx, http.MethodGet, "/rest/api/3/issue/"+url.PathEscape(key)+"?fields="+fields, nil, &issue)
 	return issue, err
@@ -537,14 +548,22 @@ func (c *CloudClient) TransitionJiraIssue(ctx context.Context, key, transitionID
 	payload := map[string]any{
 		"transition": map[string]string{"id": transitionID},
 	}
-	return c.doJSON(ctx, http.MethodPost, "/rest/api/3/issue/"+url.PathEscape(key)+"/transitions", payload, nil)
+	err := c.doJSON(ctx, http.MethodPost, "/rest/api/3/issue/"+url.PathEscape(key)+"/transitions", payload, nil)
+	if err == nil {
+		c.documents.clear()
+	}
+	return err
 }
 
 func (c *CloudClient) AddJiraComment(ctx context.Context, key, markdown string) error {
 	payload := map[string]any{
 		"body": MarkdownToSimpleADF(markdown),
 	}
-	return c.doJSON(ctx, http.MethodPost, "/rest/api/3/issue/"+url.PathEscape(key)+"/comment", payload, nil)
+	err := c.doJSON(ctx, http.MethodPost, "/rest/api/3/issue/"+url.PathEscape(key)+"/comment", payload, nil)
+	if err == nil {
+		c.documents.clear()
+	}
+	return err
 }
 
 // --- Confluence Cloud REST API v2 + v1 CQL Search ---

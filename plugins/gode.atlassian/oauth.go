@@ -84,6 +84,10 @@ func (p *AtlassianPlugin) effectiveOAuthProxyURL() string {
 	p.mu.RLock()
 	proxy := strings.TrimSpace(p.oauthProxyURL)
 	p.mu.RUnlock()
+	return resolveOAuthProxyURL(proxy)
+}
+
+func resolveOAuthProxyURL(proxy string) string {
 	if proxy != "" {
 		return strings.TrimRight(proxy, "/")
 	}
@@ -561,8 +565,16 @@ func (p *AtlassianPlugin) submitSwitchSite(_ context.Context, params godeplugin.
 	p.siteURL = siteURL
 	p.cloudID = cloudID
 	if p.client != nil && p.client.AuthMode == AuthModeOAuth2 {
-		p.client.SiteURL = normalizeSiteURL(siteURL)
-		p.client.CloudID = cloudID
+		// Keep in-flight requests and their cached documents scoped to the old site.
+		old := p.client
+		old.oauthMu.Lock()
+		p.client = NewOAuthCloudClient(OAuthClientOptions{
+			SiteURL: siteURL, CloudID: cloudID, APIBaseURL: old.APIBaseURL,
+			AccessToken: old.accessToken, RefreshToken: old.refreshToken, ExpiresAt: old.expiresAt,
+			ProxyURL: old.OAuthProxyURL, ClientID: old.OAuthClientID, ClientSecret: old.OAuthClientSecret,
+			OnRefreshed: old.OnTokenRefreshed,
+		})
+		old.oauthMu.Unlock()
 	}
 	p.mu.Unlock()
 	p.persistHostState(godeplugin.HostPersistStateParams{

@@ -12,9 +12,10 @@ func (p *AtlassianPlugin) QueryView(ctx context.Context, params godeplugin.ViewQ
 	tabs := []godeplugin.ViewTab{
 		{ID: "jira", Label: "Jira"},
 		{ID: "confluence", Label: "Confluence"},
+		{ID: "workload", Label: "工时"},
 	}
 	activeTab := params.Tab
-	if activeTab != "confluence" {
+	if activeTab != "confluence" && activeTab != "workload" {
 		activeTab = "jira"
 	}
 
@@ -33,6 +34,9 @@ func (p *AtlassianPlugin) QueryView(ctx context.Context, params godeplugin.ViewQ
 		}, nil
 	}
 
+	if activeTab == "workload" {
+		return p.queryWorkloadView(ctx, cl, tabs, params)
+	}
 	if activeTab == "confluence" {
 		return p.queryConfluenceView(ctx, cl, spaceKey, tabs, params)
 	}

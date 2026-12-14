@@ -144,13 +144,14 @@ type ViewQueryParams struct {
 
 // ViewQueryResult describes a declarative native sidebar view rendered by MyGo.
 type ViewQueryResult struct {
-	Tabs       []ViewTab    `json:"tabs,omitempty"`
-	ActiveTab  string       `json:"activeTab,omitempty"`
-	Filters    []ViewFilter `json:"filters,omitempty"`
-	ActiveFilt string       `json:"activeFilter,omitempty"`
-	Items      []ViewItem   `json:"items,omitempty"`
-	StatusText string       `json:"statusText,omitempty"`
-	EmptyState *EmptyState  `json:"emptyState,omitempty"`
+	SearchPlaceholder string       `json:"searchPlaceholder,omitempty"`
+	Tabs              []ViewTab    `json:"tabs,omitempty"`
+	ActiveTab         string       `json:"activeTab,omitempty"`
+	Filters           []ViewFilter `json:"filters,omitempty"`
+	ActiveFilt        string       `json:"activeFilter,omitempty"`
+	Items             []ViewItem   `json:"items,omitempty"`
+	StatusText        string       `json:"statusText,omitempty"`
+	EmptyState        *EmptyState  `json:"emptyState,omitempty"`
 }
 
 // ViewTab is a sub-tab inside a plugin sidebar (e.g., Jira / Confluence).
@@ -212,6 +213,38 @@ type DocumentView struct {
 	MarkdownBody string         `json:"markdownBody"`
 	LinkedItems  []LinkedItem   `json:"linkedItems,omitempty"`
 	Comments     []CommentItem  `json:"comments,omitempty"`
+	Schedule     *ScheduleView  `json:"schedule,omitempty"` // Optional native timeline, with MarkdownBody as fallback.
+}
+
+// ScheduleView describes a single person's plan. Dates are inclusive local
+// calendar dates (YYYY-MM-DD), and durations are in hours within this view.
+type ScheduleView struct {
+	Period  string         `json:"period"`
+	Today   string         `json:"today"`
+	Days    []ScheduleDay  `json:"days"`
+	Tasks   []ScheduleTask `json:"tasks"`
+	Pending []LinkedItem   `json:"pending,omitempty"`
+}
+
+type ScheduleDay struct {
+	Date        string  `json:"date"`
+	DocumentURI string  `json:"documentUri,omitempty"`
+	Planned     float64 `json:"planned"`
+	Capacity    float64 `json:"capacity"`
+	Incomplete  bool    `json:"incomplete,omitempty"`
+}
+
+type ScheduleTask struct {
+	Detail      string  `json:"detail,omitempty"`
+	ID          string  `json:"id"`
+	Title       string  `json:"title"`
+	Status      string  `json:"status"`
+	Tone        string  `json:"tone,omitempty"`
+	DocumentURI string  `json:"documentUri,omitempty"`
+	StartDate   string  `json:"startDate"`
+	EndDate     string  `json:"endDate"`
+	Hours       float64 `json:"hours"`
+	Incomplete  bool    `json:"incomplete,omitempty"`
 }
 
 // MetaItem is a key-value pill shown in the virtual document header.
@@ -261,26 +294,31 @@ type AssetResolveResult struct {
 
 // ActionExecuteParams invokes a plugin command, document button, or context menu action.
 type ActionExecuteParams struct {
-	ActionID    string            `json:"actionId"`
-	DocumentURI string            `json:"documentUri,omitempty"`
-	ItemID      string            `json:"itemId,omitempty"`
-	Payload     string            `json:"payload,omitempty"`
-	FormValues  map[string]string `json:"formValues,omitempty"`
+	// A capable host can open the UI first, then repeat this read-only
+	// context request with DeferContext false if ContextPending is set.
+	DeferContext bool              `json:"deferContext,omitempty"`
+	ActionID     string            `json:"actionId"`
+	DocumentURI  string            `json:"documentUri,omitempty"`
+	ItemID       string            `json:"itemId,omitempty"`
+	Payload      string            `json:"payload,omitempty"`
+	FormValues   map[string]string `json:"formValues,omitempty"`
 }
 
 // ActionExecuteResult tells Gode how to react to a completed plugin action.
 type ActionExecuteResult struct {
-	Toast              string              `json:"toast,omitempty"`
-	ToastTone          string              `json:"toastTone,omitempty"` // "info", "ok", "warn", "error"
-	CopyText           string              `json:"copyText,omitempty"`
-	OpenURL            string              `json:"openUrl,omitempty"`
-	OpenDocumentURI    string              `json:"openDocumentUri,omitempty"`
-	RefreshDocument    bool                `json:"refreshDocument,omitempty"`
-	RefreshView        bool                `json:"refreshView,omitempty"`
-	OpenSettings       bool                `json:"openSettings,omitempty"`
-	InvokeAI           *InvokeAISpec       `json:"invokeAi,omitempty"`
-	OpenWorkflowDialog *WorkflowLaunchSpec `json:"openWorkflowDialog,omitempty"`
-	OpenPromptForm     *PromptFormSpec     `json:"openPromptForm,omitempty"`
+	ContextPending             bool                `json:"contextPending,omitempty"`
+	InvalidateDocumentPrefixes []string            `json:"invalidateDocumentPrefixes,omitempty"`
+	Toast                      string              `json:"toast,omitempty"`
+	ToastTone                  string              `json:"toastTone,omitempty"` // "info", "ok", "warn", "error"
+	CopyText                   string              `json:"copyText,omitempty"`
+	OpenURL                    string              `json:"openUrl,omitempty"`
+	OpenDocumentURI            string              `json:"openDocumentUri,omitempty"`
+	RefreshDocument            bool                `json:"refreshDocument,omitempty"`
+	RefreshView                bool                `json:"refreshView,omitempty"`
+	OpenSettings               bool                `json:"openSettings,omitempty"`
+	InvokeAI                   *InvokeAISpec       `json:"invokeAi,omitempty"`
+	OpenWorkflowDialog         *WorkflowLaunchSpec `json:"openWorkflowDialog,omitempty"`
+	OpenPromptForm             *PromptFormSpec     `json:"openPromptForm,omitempty"`
 }
 
 // InvokeAISpec sends prompt + structured context attachments directly to Gode's AI sidebar.

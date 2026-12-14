@@ -1,7 +1,7 @@
 # Gode IDE · Atlassian Cloud plugin privacy notice
 
 **Developer**  Chuan Zhang (banmashushu)  
-**Scope**  Gode IDE v0.7.2, Atlassian Cloud (Confluence & Jira) plugin v0.1.0 and its default OAuth service  
+**Scope**  Gode IDE v0.7.2, Atlassian Cloud (Confluence & Jira) plugin v0.1.0–v0.2.0 and its default OAuth service<br>
 **Last updated**  December 14, 2026
 
 [中文说明](#中文说明)
@@ -9,6 +9,8 @@
 ## What the plugin does
 
 When you connect an Atlassian site, Gode uses your permissions to show Jira issues and Confluence pages in the editor. It can search your site, load linked documents and display attachments. When you or an authorized tool request it, the plugin can also post Jira comments and change issue status. Those actions are recorded in Jira under your account.
+
+Version 0.2.0 reads Jira scheduling fields, worklogs and change history. Saving an estimate or worklog sends the selected changes to Jira. The plugin searches Confluence for designs using issue keys and summaries. It prepares fallback drafts in memory, without writing to Confluence. Drafts included in a workflow or chat may go to your selected AI provider and remain in chat history.
 
 ## Information used and where it goes
 
@@ -32,13 +34,14 @@ Local settings persist until changed or removed. Downloaded media can remain on 
 ## 中文说明
 
 **开发者**  Chuan Zhang（banmashushu）  
-**适用范围**  Gode IDE v0.7.2、Atlassian Cloud 插件 v0.1.0 及默认 OAuth 服务  
+**适用范围**  Gode IDE v0.7.2、Atlassian Cloud 插件 v0.1.0–v0.2.0 及默认 OAuth 服务<br>
 **更新日期**  2026 年 12 月 14 日
 
 ### 插件用途与数据流向
 
 授权后，Gode 根据你在所选站点的权限，搜索和展示 Jira 工单、Confluence 页面、关联文档及附件。你或获授权的工具还可以通过插件发表评论、更改 Jira 工单状态。这些操作会记录在你的 Jira 账号下。
 
+- **个人工时与方案（v0.2.0）**  插件读取 Jira 排期、工时记录和改动历史，保存时将提交的预估或工时变更写入 Jira。插件会用工单号和标题搜索 Confluence，临时草稿在内存中生成，不写入 Confluence。若随工作流或对话发送，草稿可能交给所选 AI 服务商并保留在对话历史中。
 - **Atlassian**  插件会获取账号和已授权站点的信息，可能包括账号 ID、显示名、邮箱、站点网址及站点 ID。搜索词、文档和工单标识、评论及状态变更会发送给 Atlassian。搜索结果及附件可能包含他人的姓名、消息或文件。
 - **OAuth 登录**  浏览器将临时授权码回传到本机。默认代理 `gode-atlassian-oauth.banmashushu.workers.dev` 运行于 Cloudflare Workers，负责向 Atlassian 换取和刷新令牌。代理在传输过程中处理授权码和令牌，代理代码不会将其写入数据库或应用日志。Cloudflare 为提供网络服务会处理 IP 地址等网络信息。如果使用自定义令牌代理，相关交换由该代理的运营方处理。
 - **内容访问**  插件直接向 Atlassian 请求工单、页面和附件。默认令牌代理不会收到这些内容请求。

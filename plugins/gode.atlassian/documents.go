@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/banmashushu/gode-plugins/pkg/godeplugin"
 )
@@ -30,6 +32,15 @@ func (p *AtlassianPlugin) OpenDocument(ctx context.Context, params godeplugin.Do
 		return godeplugin.DocumentView{}, fmt.Errorf("不支持的 Atlassian 文档路径: %q", u.Path)
 	}
 	switch pathParts[0] {
+	case "workload":
+		if len(pathParts) != 3 {
+			return godeplugin.DocumentView{}, fmt.Errorf("请指定工时周期和日期")
+		}
+		return p.openWorkloadDocument(ctx, cl, pathParts[1], pathParts[2])
+	case "time", "history":
+		return p.openTimeDocument(ctx, cl, pathParts[0], pathParts[1])
+	case "plan":
+		return p.openLocalPlan(ctx, cl, pathParts[1], params.Refresh)
 	case "jira":
 		return p.openJiraDocument(ctx, cl, pathParts[1])
 	case "confluence":
@@ -40,6 +51,17 @@ func (p *AtlassianPlugin) OpenDocument(ctx context.Context, params godeplugin.Do
 }
 
 func (p *AtlassianPlugin) openJiraDocument(ctx context.Context, cl *CloudClient, key string) (godeplugin.DocumentView, error) {
+	linksCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	type remoteResult struct {
+		links []JiraRemoteLink
+		err   error
+	}
+	remote := make(chan remoteResult, 1)
+	go func() {
+		links, err := cl.GetJiraRemoteLinks(linksCtx, key)
+		remote <- remoteResult{links, err}
+	}()
 	issue, err := cl.GetJiraIssue(ctx, key)
 	if err != nil {
 		return godeplugin.DocumentView{}, err
@@ -111,8 +133,9 @@ func (p *AtlassianPlugin) openJiraDocument(ctx context.Context, cl *CloudClient,
 		}
 		linkedOrder = append(linkedOrder, pageID)
 	}
-	if rlinks, err := cl.GetJiraRemoteLinks(ctx, key); err == nil {
-		for _, rl := range rlinks {
+	rlinks := <-remote
+	if rlinks.err == nil {
+		for _, rl := range rlinks.links {
 			ids := ExtractConfluencePageIDs(rl.Object.URL)
 			for _, pid := range ids {
 				addLinked(pid, rl.Object.Title, rl.Object.URL)
@@ -122,11 +145,48 @@ func (p *AtlassianPlugin) openJiraDocument(ctx context.Context, cl *CloudClient,
 	for _, pid := range ExtractConfluencePageIDs(allText.String()) {
 		addLinked(pid, "", cl.SiteURL+"/wiki/pages/viewpage.action?pageId="+pid)
 	}
+	// Keep explicit links. Look for a design as well if the issue only links
+	// to unrelated material (e.g. product notes).
+	hasPlan := false
+	for _, item := range linkedMap {
+		if designTitle.MatchString(item.Title) {
+			hasPlan = true
+			break
+		}
+	}
+	if !hasPlan {
+		searchCtx, stop := context.WithTimeout(ctx, 4*time.Second)
+		found, incomplete := p.findPlans(searchCtx, cl, issue)
+		stop()
+		for _, pg := range found {
+			ext := cl.SiteURL + "/wiki/pages/viewpage.action?pageId=" + pg.ID
+			if pg.Links.WebUI != "" {
+				ext = joinWikiURL(cl.SiteURL, pg.Links.WebUI)
+			}
+			addLinked(pg.ID, pg.Title, ext)
+			item := linkedMap[pg.ID]
+			item.Title = pg.Title
+			item.Subtitle = "Confluence · 匹配的技术方案"
+			linkedMap[pg.ID] = item
+		}
+		if len(found) == 0 {
+			reason := "未找到匹配的技术方案，仅本地可见"
+			if incomplete || rlinks.err != nil {
+				reason = "文档检索未完成，可刷新重试。草稿仅本地可见"
+			}
+			linkedOrder = append([]string{"draft"}, linkedOrder...)
+			linkedMap["draft"] = godeplugin.LinkedItem{ID: issue.Key, Title: issue.Key + " · 本地临时技术方案", Subtitle: reason, DocumentURI: pluginRoot + "plan/" + issue.Key, AutoAttachForAI: true}
+		}
+	}
 	linked := make([]godeplugin.LinkedItem, 0, len(linkedOrder))
 	for _, pid := range linkedOrder {
 		linked = append(linked, linkedMap[pid])
 	}
 
+	// Prefer plans over supplemental pages when the workflow attachment limit applies.
+	sort.SliceStable(linked, func(i, j int) bool {
+		return designTitle.MatchString(linked[i].Title) && !designTitle.MatchString(linked[j].Title)
+	})
 	meta := []godeplugin.MetaItem{
 		{Label: "状态", Value: issue.Fields.Status.Name, Tone: statusTone(issue.Fields.Status.StatusCategory.Key)},
 	}
@@ -152,7 +212,7 @@ func (p *AtlassianPlugin) openJiraDocument(ctx context.Context, cl *CloudClient,
 		kindBadge = "Jira · " + issue.Fields.IssueType.Name
 	}
 
-	return godeplugin.DocumentView{
+	doc := godeplugin.DocumentView{
 		URI:         "gode-plugin://" + pluginID + "/jira/" + issue.Key,
 		TabTitle:    issue.Key,
 		Title:       issue.Key + " " + issue.Fields.Summary,
@@ -169,10 +229,22 @@ func (p *AtlassianPlugin) openJiraDocument(ctx context.Context, cl *CloudClient,
 		MarkdownBody: descMD,
 		LinkedItems:  linked,
 		Comments:     comments,
-	}, nil
+	}
+	addJiraTimeDetails(&doc, issue)
+	cl.documents.put(doc)
+	return doc, nil
 }
 
 func (p *AtlassianPlugin) openConfluenceDocument(ctx context.Context, cl *CloudClient, pageID string) (godeplugin.DocumentView, error) {
+	return p.readConfluence(ctx, cl, pageID, false)
+}
+
+func (p *AtlassianPlugin) readConfluence(ctx context.Context, cl *CloudClient, pageID string, textOnly bool) (godeplugin.DocumentView, error) {
+	if textOnly {
+		if doc, ok := cl.documents.get(pluginRoot + "confluence/" + pageID); ok {
+			return doc, nil
+		}
+	}
 	page, err := cl.GetConfluencePage(ctx, pageID)
 	if err != nil {
 		return godeplugin.DocumentView{}, err
@@ -180,7 +252,8 @@ func (p *AtlassianPlugin) openConfluenceDocument(ctx context.Context, cl *CloudC
 
 	attByID := map[string]string{}
 	attByTitle := map[string]string{}
-	if atts, err := cl.ListConfluenceAttachments(ctx, pageID); err == nil {
+	if !textOnly {
+		atts, _ := cl.ListConfluenceAttachments(ctx, pageID)
 		for _, a := range atts {
 			dl := a.DownloadLink
 			if dl == "" {
@@ -211,12 +284,16 @@ func (p *AtlassianPlugin) openConfluenceDocument(ctx context.Context, cl *CloudC
 	} else if page.Body != nil && page.Body.Storage != nil && page.Body.Storage.Value != "" {
 		md = StorageHTMLToMarkdown(page.Body.Storage.Value)
 	}
+	if md == "" && textOnly {
+		return godeplugin.DocumentView{}, fmt.Errorf("Confluence 页面没有可供 AI 读取的正文")
+	}
 	if md == "" {
 		md = "_（该文档暂无正文内容）_"
 	}
 
 	var linked []godeplugin.LinkedItem
-	if children, err := cl.ListPageChildren(ctx, pageID, 20); err == nil {
+	if !textOnly {
+		children, _ := cl.ListPageChildren(ctx, pageID, 20)
 		for _, ch := range children {
 			linked = append(linked, godeplugin.LinkedItem{
 				ID:          ch.ID,
@@ -245,7 +322,7 @@ func (p *AtlassianPlugin) openConfluenceDocument(ctx context.Context, cl *CloudC
 		tabTitle = string([]rune(tabTitle)[:24]) + "…"
 	}
 
-	return godeplugin.DocumentView{
+	doc := godeplugin.DocumentView{
 		URI:         "gode-plugin://" + pluginID + "/confluence/" + page.ID,
 		TabTitle:    tabTitle,
 		Title:       page.Title,
@@ -258,7 +335,9 @@ func (p *AtlassianPlugin) openConfluenceDocument(ctx context.Context, cl *CloudC
 		},
 		MarkdownBody: md,
 		LinkedItems:  linked,
-	}, nil
+	}
+	cl.documents.put(doc)
+	return doc, nil
 }
 
 func joinWikiURL(siteURL, rawPath string) string {
