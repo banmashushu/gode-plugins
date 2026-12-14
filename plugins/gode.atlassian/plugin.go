@@ -43,6 +43,10 @@ type AtlassianPlugin struct {
 
 	oauthMu      sync.Mutex
 	pendingOAuth *pendingOAuthSession
+
+	sidebarWrite sync.Mutex
+	profiles     map[string]string
+	oauthProfile string
 }
 
 const defaultJiraJQL = "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"
@@ -179,6 +183,7 @@ func (p *AtlassianPlugin) applyConfig(cfg, sec map[string]string) {
 	} else {
 		p.client = NewCloudClient(site, email, token)
 	}
+	p.restoreSidebarLocked(cfg)
 }
 
 func (p *AtlassianPlugin) Shutdown(_ context.Context) error {
@@ -220,7 +225,7 @@ func (p *AtlassianPlugin) Initialize(_ context.Context, params godeplugin.InitPa
 	}
 	return godeplugin.InitResult{
 		Name:            "Atlassian Cloud (Confluence & Jira)",
-		Version:         "0.2.0",
+		Version:         "0.3.0",
 		ProtocolVersion: godeplugin.ProtocolVersion,
 		StatusText:      status,
 		Connected:       connected,

@@ -35,10 +35,21 @@ func (p *AtlassianPlugin) QueryView(ctx context.Context, params godeplugin.ViewQ
 	}
 
 	if activeTab == "workload" {
-		return p.queryWorkloadView(ctx, cl, tabs, params)
+		result, err := p.queryWorkloadView(ctx, cl, tabs, params)
+		result.CacheSeconds = 60
+		if result.EmptyState != nil && result.EmptyState.ActionID == "open_settings" {
+			result.Problem = result.EmptyState.Description
+		}
+		return result, err
 	}
 	if activeTab == "confluence" {
+		if params.Options != nil {
+			return p.wikiSidebar(ctx, cl, spaceKey, tabs, params)
+		}
 		return p.queryConfluenceView(ctx, cl, spaceKey, tabs, params)
+	}
+	if params.Options != nil {
+		return p.jiraSidebar(ctx, cl, defaultJQL, tabs, params)
 	}
 	return p.queryJiraView(ctx, cl, defaultJQL, tabs, params)
 }
@@ -92,32 +103,7 @@ func (p *AtlassianPlugin) queryJiraView(ctx context.Context, cl *CloudClient, de
 
 	items := make([]godeplugin.ViewItem, 0, len(issues))
 	for _, iss := range issues {
-		subParts := []string{}
-		if iss.Fields.IssueType.Name != "" {
-			subParts = append(subParts, iss.Fields.IssueType.Name)
-		}
-		if iss.Fields.Priority != nil && iss.Fields.Priority.Name != "" {
-			subParts = append(subParts, iss.Fields.Priority.Name)
-		}
-		if iss.Fields.Assignee != nil && iss.Fields.Assignee.DisplayName != "" {
-			subParts = append(subParts, iss.Fields.Assignee.DisplayName)
-		}
-		uri := "gode-plugin://" + pluginID + "/jira/" + iss.Key
-		items = append(items, godeplugin.ViewItem{
-			ID:          "jira:" + iss.Key,
-			Title:       iss.Key + " " + iss.Fields.Summary,
-			Subtitle:    strings.Join(subParts, " · "),
-			Badge:       iss.Fields.Status.Name,
-			BadgeTone:   statusTone(iss.Fields.Status.StatusCategory.Key),
-			Icon:        "issue",
-			DocumentURI: uri,
-			ContextActions: []godeplugin.ContextAction{
-				{ID: "run_task", Label: "一键执行任务...", Icon: "play", Payload: iss.Key},
-				{ID: "send_to_ai", Label: "发送到 AI 对话", Icon: "chat", Payload: iss.Key},
-				{ID: "copy_branch", Label: "复制建议分支名", Payload: iss.Key + "|" + iss.Fields.Summary},
-				{ID: "open_browser", Label: "在浏览器中打开", Payload: cl.SiteURL + "/browse/" + iss.Key},
-			},
-		})
+		items = append(items, jiraItem(cl, iss))
 	}
 	res := godeplugin.ViewQueryResult{
 		Tabs:       tabs,

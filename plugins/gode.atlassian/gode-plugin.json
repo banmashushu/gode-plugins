@@ -1,9 +1,9 @@
 {
   "id": "gode.atlassian",
   "name": "Atlassian Cloud (Confluence & Jira)",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "banmashushu",
-  "description": "在 Gode 内查看个人排期、管理 Jira 工时与改动历史，查找 Confluence 技术方案，并交给 AI 执行与跑测。",
+  "description": "在 Gode 按视图筛选和排序 Jira 工单，收藏、检索 Confluence 文档，管理个人排期、工时和改动历史。",
   "category": "collaboration",
   "tags": [
     "jira",
@@ -42,7 +42,7 @@
     "sidebarViews": [
       {
         "id": "atlassian.explorer",
-        "title": "Atlassian",
+        "title": "Atlassian Cloud",
         "icon": "book"
       }
     ],
@@ -163,14 +163,14 @@
         "label": "默认 Jira 工单筛选 (JQL)",
         "type": "string",
         "default": "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC",
-        "description": "侧栏「指派给我」视图使用的默认 JQL"
+        "description": "Jira「我的任务」使用的 JQL。关键词在此范围内搜索，可在侧栏选择其他排序。"
       },
       {
         "key": "confluenceSpaceKey",
         "label": "优先 Confluence 空间 Key（可选）",
         "type": "string",
         "placeholder": "例如 ENG 或 ARCH",
-        "description": "留空则列出全部可访问空间"
+        "description": "多个空间 Key 用逗号分隔。搜索时默认使用这些空间和侧栏固定的空间，可切换至全部空间。"
       },
       {
         "key": "workloadIssueTypes",

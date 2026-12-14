@@ -134,24 +134,33 @@ type TestConnectionResult struct {
 
 // ViewQueryParams requests items for a declarative plugin sidebar view.
 type ViewQueryParams struct {
-	ViewID   string `json:"viewId"`
-	Tab      string `json:"tab,omitempty"`
-	Query    string `json:"query,omitempty"`
-	FilterID string `json:"filterId,omitempty"`
-	ParentID string `json:"parentId,omitempty"`
-	Refresh  bool   `json:"refresh,omitempty"`
+	// Options is non-nil when the host supports the optional sidebar controls.
+	Options  *ViewOptions `json:"options,omitempty"`
+	Cursor   string       `json:"cursor,omitempty"`
+	ViewID   string       `json:"viewId"`
+	Tab      string       `json:"tab,omitempty"`
+	Query    string       `json:"query,omitempty"`
+	FilterID string       `json:"filterId,omitempty"`
+	ParentID string       `json:"parentId,omitempty"`
+	Refresh  bool         `json:"refresh,omitempty"`
 }
 
 // ViewQueryResult describes a declarative native sidebar view rendered by MyGo.
 type ViewQueryResult struct {
-	SearchPlaceholder string       `json:"searchPlaceholder,omitempty"`
-	Tabs              []ViewTab    `json:"tabs,omitempty"`
-	ActiveTab         string       `json:"activeTab,omitempty"`
-	Filters           []ViewFilter `json:"filters,omitempty"`
-	ActiveFilt        string       `json:"activeFilter,omitempty"`
-	Items             []ViewItem   `json:"items,omitempty"`
-	StatusText        string       `json:"statusText,omitempty"`
-	EmptyState        *EmptyState  `json:"emptyState,omitempty"`
+	// Local views (favorites, history) are recomputed without remote reads.
+	Local             bool          `json:"local,omitempty"`
+	Controls          *ViewControls `json:"controls,omitempty"`
+	NextCursor        string        `json:"nextCursor,omitempty"`
+	CacheSeconds      int           `json:"cacheSeconds,omitempty"`
+	Problem           string        `json:"problem,omitempty"`
+	SearchPlaceholder string        `json:"searchPlaceholder,omitempty"`
+	Tabs              []ViewTab     `json:"tabs,omitempty"`
+	ActiveTab         string        `json:"activeTab,omitempty"`
+	Filters           []ViewFilter  `json:"filters,omitempty"`
+	ActiveFilt        string        `json:"activeFilter,omitempty"`
+	Items             []ViewItem    `json:"items,omitempty"`
+	StatusText        string        `json:"statusText,omitempty"`
+	EmptyState        *EmptyState   `json:"emptyState,omitempty"`
 }
 
 // ViewTab is a sub-tab inside a plugin sidebar (e.g., Jira / Confluence).
@@ -168,6 +177,13 @@ type ViewFilter struct {
 
 // ViewItem is one tree/list row rendered natively by Gode's sidebar.
 type ViewItem struct {
+	Card        *ViewCard     `json:"card,omitempty"`
+	Section     *ViewSection  `json:"section,omitempty"`
+	QuickAction *ActionButton `json:"quickAction,omitempty"`
+	// OpenFilter switches to a different filter in the same view.
+	OpenFilter string `json:"openFilter,omitempty"`
+	// Rank groups items across pages. Equal ranks retain server order.
+	Rank           int             `json:"rank,omitempty"`
 	ID             string          `json:"id"`
 	Title          string          `json:"title"`
 	Subtitle       string          `json:"subtitle,omitempty"`
@@ -203,17 +219,18 @@ type DocumentOpenParams struct {
 
 // DocumentView describes a rich native virtual document tab rendered by Gode.
 type DocumentView struct {
-	URI          string         `json:"uri"`
-	TabTitle     string         `json:"tabTitle"`
-	Title        string         `json:"title"`
-	KindBadge    string         `json:"kindBadge,omitempty"`
-	ExternalURL  string         `json:"externalUrl,omitempty"`
-	Meta         []MetaItem     `json:"meta,omitempty"`
-	Actions      []ActionButton `json:"actions,omitempty"`
-	MarkdownBody string         `json:"markdownBody"`
-	LinkedItems  []LinkedItem   `json:"linkedItems,omitempty"`
-	Comments     []CommentItem  `json:"comments,omitempty"`
-	Schedule     *ScheduleView  `json:"schedule,omitempty"` // Optional native timeline, with MarkdownBody as fallback.
+	Details      *DocumentDetails `json:"details,omitempty"`
+	URI          string           `json:"uri"`
+	TabTitle     string           `json:"tabTitle"`
+	Title        string           `json:"title"`
+	KindBadge    string           `json:"kindBadge,omitempty"`
+	ExternalURL  string           `json:"externalUrl,omitempty"`
+	Meta         []MetaItem       `json:"meta,omitempty"`
+	Actions      []ActionButton   `json:"actions,omitempty"`
+	MarkdownBody string           `json:"markdownBody"`
+	LinkedItems  []LinkedItem     `json:"linkedItems,omitempty"`
+	Comments     []CommentItem    `json:"comments,omitempty"`
+	Schedule     *ScheduleView    `json:"schedule,omitempty"` // Optional native timeline, with MarkdownBody as fallback.
 }
 
 // ScheduleView describes a single person's plan. Dates are inclusive local
@@ -265,6 +282,7 @@ type ActionButton struct {
 
 // LinkedItem is a related document/issue displayed alongside the main body.
 type LinkedItem struct {
+	SidebarTab      string `json:"sidebarTab,omitempty"`
 	ID              string `json:"id,omitempty"`
 	Title           string `json:"title"`
 	Subtitle        string `json:"subtitle,omitempty"`
@@ -306,6 +324,9 @@ type ActionExecuteParams struct {
 
 // ActionExecuteResult tells Gode how to react to a completed plugin action.
 type ActionExecuteResult struct {
+	// Update a local toggle without refreshing the open document.
+	QuickAction                *ActionButton       `json:"quickAction,omitempty"`
+	RefreshTabs                []string            `json:"refreshTabs,omitempty"`
 	ContextPending             bool                `json:"contextPending,omitempty"`
 	InvalidateDocumentPrefixes []string            `json:"invalidateDocumentPrefixes,omitempty"`
 	Toast                      string              `json:"toast,omitempty"`
@@ -412,6 +433,8 @@ type HostNotifyParams struct {
 // keychain-backed secrets within its own isolated namespace (e.g. OAuth 2.0
 // access/refresh tokens and discovered cloudId/siteURL).
 type HostPersistStateParams struct {
+	RefreshLocal  bool              `json:"refreshLocal,omitempty"`
+	RefreshTabs   []string          `json:"refreshTabs,omitempty"`
 	Config        map[string]string `json:"config,omitempty"`
 	Secrets       map[string]string `json:"secrets,omitempty"`
 	DeleteSecrets []string          `json:"deleteSecrets,omitempty"`

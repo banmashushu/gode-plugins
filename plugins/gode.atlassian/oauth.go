@@ -290,8 +290,14 @@ func (p *AtlassianPlugin) startOAuthLogin(ctx context.Context) (authorizeURL str
 				ClientSecret: directClientSecret,
 				OnRefreshed:  p.onOAuthTokensRefreshed,
 			})
-			if me, err := probeClient.Myself(exCtx); err == nil && strings.TrimSpace(me.DisplayName) != "" {
-				accountName = me.DisplayName
+			profile := rand.Text()
+			if me, err := probeClient.Myself(exCtx); err == nil {
+				if me.AccountID != "" {
+					profile = profileHash(me.AccountID)
+				}
+				if strings.TrimSpace(me.DisplayName) != "" {
+					accountName = me.DisplayName
+				}
 			}
 
 			// Commit to in-memory plugin state immediately.
@@ -304,6 +310,8 @@ func (p *AtlassianPlugin) startOAuthLogin(ctx context.Context) (authorizeURL str
 			p.oauthRefreshToken = tok.RefreshToken
 			p.oauthExpiresAt = expiresAt
 			p.client = probeClient
+			p.oauthProfile = profile
+			p.bindSidebarLocked()
 			p.mu.Unlock()
 
 			// Persist tokens into OS Keychain & site metadata into settings.json via host.
@@ -316,6 +324,7 @@ func (p *AtlassianPlugin) startOAuthLogin(ctx context.Context) (authorizeURL str
 					"oauthCloudId":     chosen.ID,
 					"oauthExpiresAt":   expiresAt.UTC().Format(time.RFC3339),
 					"oauthAccountName": accountName,
+					"oauthProfile":     profile,
 				},
 				Secrets: map[string]string{
 					"oauthAccessToken": tok.AccessToken,
@@ -575,6 +584,7 @@ func (p *AtlassianPlugin) submitSwitchSite(_ context.Context, params godeplugin.
 			OnRefreshed: old.OnTokenRefreshed,
 		})
 		old.oauthMu.Unlock()
+		p.bindSidebarLocked()
 	}
 	p.mu.Unlock()
 	p.persistHostState(godeplugin.HostPersistStateParams{

@@ -60,6 +60,7 @@ type CloudClient struct {
 
 	HTTP      *http.Client
 	documents contextDocuments
+	sidebar   sidebarState
 }
 
 func normalizeSiteURL(siteURL string) string {
@@ -316,6 +317,9 @@ func (c *CloudClient) doJSON(ctx context.Context, method, path string, reqBody a
 			if err := json.Unmarshal(respBytes, out); err != nil {
 				return fmt.Errorf("解析 Atlassian API 响应失败: %w", err)
 			}
+			if paged, ok := out.(interface{ readPagination(http.Header) }); ok {
+				paged.readPagination(resp.Header)
+			}
 		}
 		return nil
 	}
@@ -432,9 +436,11 @@ type JiraUser struct {
 }
 
 type JiraIssue struct {
-	ID     string `json:"id"`
-	Key    string `json:"key"`
-	Fields struct {
+	StartDate string `json:"-"`
+	Sprint    string `json:"-"`
+	ID        string `json:"id"`
+	Key       string `json:"key"`
+	Fields    struct {
 		Summary     string          `json:"summary"`
 		Description json.RawMessage `json:"description"`
 		Parent      *struct {
@@ -460,6 +466,7 @@ type JiraIssue struct {
 		Reporter *JiraUser `json:"reporter"`
 		Labels   []string  `json:"labels"`
 		Updated  string    `json:"updated"`
+		DueDate  string    `json:"duedate"`
 		Comment  *struct {
 			Comments []JiraComment `json:"comments"`
 		} `json:"comment"`
@@ -524,10 +531,37 @@ func (c *CloudClient) SearchJira(ctx context.Context, jql string, maxResults int
 }
 
 func (c *CloudClient) GetJiraIssue(ctx context.Context, key string) (JiraIssue, error) {
-	fields := "summary,description,parent,status,priority,assignee,reporter,issuetype,labels,comment,attachment,updated," + jiraTimeFields
+	return c.jiraDetails(ctx, key, "10015")
+}
+
+func (c *CloudClient) jiraDetails(ctx context.Context, key, start string) (JiraIssue, error) {
+	startField := "customfield_" + start
+	fields := "summary,description,parent,status,priority,assignee,reporter,issuetype,labels,comment,attachment,updated,duedate,customfield_10020," + startField + "," + jiraTimeFields
 	var issue JiraIssue
-	err := c.doJSON(ctx, http.MethodGet, "/rest/api/3/issue/"+url.PathEscape(key)+"?fields="+fields, nil, &issue)
-	return issue, err
+	var raw json.RawMessage
+	if err := c.doJSON(ctx, http.MethodGet, "/rest/api/3/issue/"+url.PathEscape(key)+"?fields="+fields, nil, &raw); err != nil {
+		return issue, err
+	}
+	if err := json.Unmarshal(raw, &issue); err != nil {
+		return issue, err
+	}
+	// Start date IDs vary by site. A site without Jira Software may have
+	// an unrelated field at 10020, so only read actual sprint objects.
+	var extra struct{ Fields map[string]json.RawMessage }
+	if err := json.Unmarshal(raw, &extra); err != nil {
+		return issue, err
+	}
+	_ = json.Unmarshal(extra.Fields[startField], &issue.StartDate)
+	var sprints []struct{ Name, State string }
+	if json.Unmarshal(extra.Fields["customfield_10020"], &sprints) == nil {
+		for _, s := range sprints {
+			if strings.EqualFold(s.State, "active") {
+				issue.Sprint = s.Name
+				break
+			}
+		}
+	}
+	return issue, nil
 }
 
 func (c *CloudClient) GetJiraRemoteLinks(ctx context.Context, key string) ([]JiraRemoteLink, error) {
@@ -691,7 +725,11 @@ func (c *CloudClient) SearchConfluence(ctx context.Context, query, spaceKey stri
 	var clauses []string
 	clauses = append(clauses, `type = "page"`)
 	if strings.TrimSpace(spaceKey) != "" {
-		clauses = append(clauses, fmt.Sprintf(`space = %q`, strings.TrimSpace(spaceKey)))
+		if keys := configuredSpaces(spaceKey); len(keys) == 1 {
+			clauses = append(clauses, "space = "+quoteQuery(keys[0]))
+		} else if len(keys) > 1 {
+			clauses = append(clauses, "space in "+quotedList(keys))
+		}
 	}
 	if q := strings.TrimSpace(query); q != "" {
 		clauses = append(clauses, fmt.Sprintf(`text ~ %q`, q))

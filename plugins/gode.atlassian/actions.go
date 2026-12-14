@@ -39,6 +39,7 @@ func (p *AtlassianPlugin) ExecuteAction(ctx context.Context, params godeplugin.A
 		p.oauthRefreshToken = ""
 		p.cloudID = ""
 		p.account = ""
+		p.oauthProfile = ""
 		if p.authMode == AuthModeOAuth2 {
 			p.client = NewOAuthCloudClient(OAuthClientOptions{ProxyURL: proxyURL})
 		}
@@ -49,6 +50,7 @@ func (p *AtlassianPlugin) ExecuteAction(ctx context.Context, params godeplugin.A
 				"oauthCloudId":     "",
 				"oauthExpiresAt":   "",
 				"oauthAccountName": "",
+				"oauthProfile":     "",
 			},
 			DeleteSecrets: []string{"oauthAccessToken", "oauthRefreshToken"},
 			StatusText:    "未登录",
@@ -140,6 +142,9 @@ func (p *AtlassianPlugin) ExecuteAction(ctx context.Context, params godeplugin.A
 		}, nil
 	}
 
+	if strings.HasPrefix(params.ActionID, "sidebar.") {
+		return p.sidebarAction(cl, params)
+	}
 	if strings.HasPrefix(params.ActionID, "time_") {
 		res, err := p.executeTimeAction(ctx, cl, params)
 		if err == nil && res.RefreshDocument {
@@ -223,6 +228,7 @@ func (p *AtlassianPlugin) ExecuteAction(ctx context.Context, params godeplugin.A
 		}
 		return godeplugin.ActionExecuteResult{
 			Toast:                      fmt.Sprintf("已为 %s 发表评论", key),
+			RefreshTabs:                []string{"jira"},
 			InvalidateDocumentPrefixes: []string{pluginRoot + "history/" + key, pluginRoot + "plan/" + key},
 			ToastTone:                  "ok",
 			RefreshDocument:            true,

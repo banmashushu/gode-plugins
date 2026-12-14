@@ -113,6 +113,7 @@ func (p *AtlassianPlugin) CallMCPTool(ctx context.Context, params godeplugin.MCP
 		if err := cl.TransitionJiraIssue(ctx, in.Key, matchedID); err != nil {
 			return mcpErr(err.Error()), nil
 		}
+		p.persistHostState(godeplugin.HostPersistStateParams{RefreshTabs: []string{"jira", "workload"}})
 		return mcpText(fmt.Sprintf("已将 %s 转换至状态 %s", in.Key, target)), nil
 
 	case "jira_add_comment":
@@ -126,6 +127,7 @@ func (p *AtlassianPlugin) CallMCPTool(ctx context.Context, params godeplugin.MCP
 		if err := cl.AddJiraComment(ctx, in.Key, in.Body); err != nil {
 			return mcpErr(err.Error()), nil
 		}
+		p.persistHostState(godeplugin.HostPersistStateParams{RefreshTabs: []string{"jira"}})
 		return mcpText("已发表评论至 " + in.Key), nil
 
 	case "confluence_search":

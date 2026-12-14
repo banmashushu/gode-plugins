@@ -79,6 +79,18 @@ func addJiraTimeDetails(doc *godeplugin.DocumentView, issue JiraIssue) {
 		issue.timeSummary(), jiraTimeURI("time", issue.Key), jiraTimeURI("history", issue.Key), doc.MarkdownBody)
 }
 
+func issueDetails(issue JiraIssue) *godeplugin.DocumentDetails {
+	f := &issue.Fields
+	total := cmp.Or(f.TimeTracking.OriginalEstimateSeconds, f.TimeOriginalEstimate)
+	spent := cmp.Or(f.TimeTracking.TimeSpentSeconds, f.TimeSpent)
+	d := &godeplugin.DocumentDetails{Heading: "工单信息", BodyHeading: "任务描述", Estimate: issue.originalEstimate(), Spent: jiraTimeDuration(f.TimeTracking.TimeSpent, spent),
+		Remaining: jiraTimeDuration(f.TimeTracking.RemainingEstimate, cmp.Or(f.TimeTracking.RemainingEstimateSeconds, f.TimeEstimate))}
+	if total != nil && *total > 0 && spent != nil {
+		d.Progress = min(1, max(0, float32(*spent)/float32(*total)))
+	}
+	return d
+}
+
 type jiraWorklog struct {
 	ID               string          `json:"id"`
 	Author           JiraUser        `json:"author"`

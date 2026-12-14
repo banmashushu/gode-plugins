@@ -1,7 +1,7 @@
 # Gode IDE · Atlassian Cloud plugin privacy notice
 
 **Developer**  Chuan Zhang (banmashushu)  
-**Scope**  Gode IDE v0.7.2, Atlassian Cloud (Confluence & Jira) plugin v0.1.0–v0.2.0 and its default OAuth service<br>
+**Scope**  Gode IDE, Atlassian Cloud (Confluence & Jira) plugin v0.1.0–v0.3.0 and its default OAuth service<br>
 **Last updated**  December 14, 2026
 
 [中文说明](#中文说明)
@@ -21,6 +21,8 @@ Version 0.2.0 reads Jira scheduling fields, worklogs and change history. Saving 
 
 ## Data on your device
 
+The workbench stores favorite pages, pinned spaces, the IDs and titles of up to 20 recently read pages, and explicitly saved searches, filters and sort choices in local Gode settings. These preferences are scoped by site and account. Reading history excludes document bodies, comments and attachments. The sidebar lets you remove favorites, unpin spaces, clear reading history or delete saved views. Signing out separates this data from other accounts. Local records remain until removed.
+
 Gode saves the account display name or site name, site address, cloud ID and token expiry in local settings so it can restore the connection. On macOS, Gode uses Keychain for OAuth tokens. If you use API-token sign-in, Gode also saves the email and site you enter and uses the configured credential store or environment variable for the token.
 
 Local settings persist until changed or removed. Downloaded media can remain on disk for more than 24 hours. Gode keeps up to 200 cached media files per plugin and removes older files as the cache fills. AI conversation history may retain content separately until you delete it.
@@ -34,7 +36,7 @@ Local settings persist until changed or removed. Downloaded media can remain on 
 ## 中文说明
 
 **开发者**  Chuan Zhang（banmashushu）  
-**适用范围**  Gode IDE v0.7.2、Atlassian Cloud 插件 v0.1.0–v0.2.0 及默认 OAuth 服务<br>
+**适用范围**  Gode IDE、Atlassian Cloud 插件 v0.1.0–v0.3.0 及默认 OAuth 服务<br>
 **更新日期**  2026 年 12 月 14 日
 
 ### 插件用途与数据流向
@@ -48,6 +50,8 @@ Local settings persist until changed or removed. Downloaded media can remain on 
 - **可选的 AI 和工具**  启动 AI 工作流或授权工具访问时，相关工单、文档、附件或项目上下文可能会发给你选择的模型服务商或工具。分享前请核对所选内容及组织规定。服务商可能按各自政策保留数据。
 
 ### 本机存储及保留时间
+
+工作台会按站点和账号在 Gode 本机设置中保留已收藏的页面、常用空间、最多 20 条最近阅读的页面编号和标题，以及明确保存的视图（包括搜索词、筛选条件和排序）。阅读记录不保存正文、评论或附件。可在侧栏取消收藏、取消固定、清空最近阅读或移除保存的视图。退出登录会隔离这些数据，本机记录保留至删除。
 
 Gode 将账号显示名或站点名称、站点地址、云端站点 ID 和令牌到期时间写入本机设置，以便恢复连接。在 macOS 上，Gode 使用系统钥匙串保存 OAuth 令牌。使用 API Token 登录时，本机设置还会保存填写的邮箱和站点，凭证由配置的凭证存储或环境变量提供。
 

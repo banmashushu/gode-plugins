@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/url"
@@ -42,9 +43,17 @@ func (p *AtlassianPlugin) OpenDocument(ctx context.Context, params godeplugin.Do
 	case "plan":
 		return p.openLocalPlan(ctx, cl, pathParts[1], params.Refresh)
 	case "jira":
-		return p.openJiraDocument(ctx, cl, pathParts[1])
+		doc, err := p.openJiraDocument(ctx, cl, pathParts[1])
+		if err == nil {
+			p.recordIssue(cl, doc)
+		}
+		return doc, err
 	case "confluence":
-		return p.openConfluenceDocument(ctx, cl, pathParts[1])
+		doc, err := p.openConfluenceDocument(ctx, cl, pathParts[1])
+		if err == nil {
+			p.recordReading(cl, &doc)
+		}
+		return doc, err
 	default:
 		return godeplugin.DocumentView{}, fmt.Errorf("未知文档类型: %q", pathParts[0])
 	}
@@ -62,7 +71,10 @@ func (p *AtlassianPlugin) openJiraDocument(ctx context.Context, cl *CloudClient,
 		links, err := cl.GetJiraRemoteLinks(linksCtx, key)
 		remote <- remoteResult{links, err}
 	}()
-	issue, err := cl.GetJiraIssue(ctx, key)
+	p.mu.RLock()
+	startField := cmp.Or(p.workloadConfig.startField, "10015")
+	p.mu.RUnlock()
+	issue, err := cl.jiraDetails(ctx, key, startField)
 	if err != nil {
 		return godeplugin.DocumentView{}, err
 	}
@@ -124,6 +136,7 @@ func (p *AtlassianPlugin) openJiraDocument(ctx context.Context, cl *CloudClient,
 			title = "Confluence Page #" + pageID
 		}
 		linkedMap[pageID] = godeplugin.LinkedItem{
+			SidebarTab:      "confluence",
 			ID:              pageID,
 			Title:           title,
 			Subtitle:        "Confluence 关联文档",
@@ -200,6 +213,14 @@ func (p *AtlassianPlugin) openJiraDocument(ctx context.Context, cl *CloudClient,
 	if issue.Fields.Assignee != nil && issue.Fields.Assignee.DisplayName != "" {
 		meta = append(meta, godeplugin.MetaItem{Label: "经办人", Value: issue.Fields.Assignee.DisplayName})
 	}
+	if reporter := issue.Fields.Reporter; reporter != nil && reporter.DisplayName != "" {
+		meta = append(meta, godeplugin.MetaItem{Label: "报告人", Value: reporter.DisplayName})
+	}
+	for _, field := range []godeplugin.MetaItem{{Label: "迭代", Value: issue.Sprint}, {Label: "开始日期", Value: issue.StartDate}, {Label: "截止日期", Value: issue.Fields.DueDate}} {
+		if field.Value != "" {
+			meta = append(meta, field)
+		}
+	}
 	if len(issue.Fields.Labels) > 0 {
 		meta = append(meta, godeplugin.MetaItem{Label: "标签", Value: strings.Join(issue.Fields.Labels, ", ")})
 	}
@@ -224,6 +245,7 @@ func (p *AtlassianPlugin) openJiraDocument(ctx context.Context, cl *CloudClient,
 			{ID: "send_to_ai", Label: "发送到 AI 对话", Icon: "chat", Payload: issue.Key},
 			{ID: "transition", Label: "变更状态", Payload: issue.Key},
 			{ID: "add_comment", Label: "添加评论", Payload: issue.Key},
+			{ID: "atlassian.workload", Label: "查看排期", Icon: "calendar"},
 			{ID: "refresh", Label: "刷新", Payload: issue.Key},
 		},
 		MarkdownBody: descMD,
@@ -231,6 +253,7 @@ func (p *AtlassianPlugin) openJiraDocument(ctx context.Context, cl *CloudClient,
 		Comments:     comments,
 	}
 	addJiraTimeDetails(&doc, issue)
+	doc.Details = issueDetails(issue)
 	cl.documents.put(doc)
 	return doc, nil
 }
