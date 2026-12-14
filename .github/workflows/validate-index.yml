@@ -1,0 +1,32 @@
+name: Validate Registry Index
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate index.json schema & SHA-256 format
+        run: |
+          python3 - <<'PY'
+          import json, re
+          idx = json.load(open("index.json", encoding="utf-8"))
+          assert idx.get("schemaVersion") == 1, "schemaVersion must be 1"
+          hex64 = re.compile(r"^[0-9a-f]{64}$")
+          seen = set()
+          for p in idx.get("plugins", []):
+              pid = p["id"]
+              assert pid and pid not in seen, f"duplicate/empty plugin id: {pid}"
+              seen.add(pid)
+              assert p.get("versions"), f"{pid} has no versions"
+              for v in p["versions"]:
+                  assert v.get("version"), f"{pid} missing version"
+                  for plat, art in v.get("artifacts", {}).items():
+                      assert art["url"].startswith("https://"), f"{pid} {plat} must use https"
+                      assert hex64.match(art["sha256"]), f"{pid} {plat} invalid sha256"
+          print(f"OK: validated {len(seen)} plugin(s)")
+          PY
