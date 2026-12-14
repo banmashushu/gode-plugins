@@ -1,0 +1,173 @@
+name: Release Plugin
+
+on:
+  push:
+    tags:
+      - "*-v*.*.*"
+  workflow_dispatch:
+    inputs:
+      plugin_dir:
+        description: "Plugin directory under plugins/ (e.g. plugins/gode.atlassian)"
+        required: true
+        default: "plugins/gode.atlassian"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Release & Update Marketplace Index
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: auto
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve plugin metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_DIR: ${{ inputs.plugin_dir }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            # Tag format: <slug>-v<X.Y.Z> -> matches plugins/gode.<slug> or plugins/<slug>
+            if [[ ! "$REF_NAME" =~ ^([a-z0-9._-]+)-v([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
+              echo "::error::Tag must match <slug>-v<X.Y.Z>, got: $REF_NAME" >&2
+              exit 1
+            fi
+            SLUG="${BASH_REMATCH[1]}"
+            TAG_VER="${BASH_REMATCH[2]}"
+            if [[ -d "plugins/gode.${SLUG}" ]]; then
+              PLUGIN_DIR="plugins/gode.${SLUG}"
+            elif [[ -d "plugins/${SLUG}" ]]; then
+              PLUGIN_DIR="plugins/${SLUG}"
+            else
+              echo "::error::No plugin directory found for slug '${SLUG}' (checked plugins/gode.${SLUG} and plugins/${SLUG})" >&2
+              exit 1
+            fi
+          else
+            PLUGIN_DIR="$INPUT_DIR"
+            TAG_VER=""
+          fi
+
+          MANIFEST="${PLUGIN_DIR}/gode-plugin.json"
+          [[ -f "$MANIFEST" ]] || { echo "::error::Missing $MANIFEST" >&2; exit 1; }
+          ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$MANIFEST")"
+          NAME="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["name"])' "$MANIFEST")"
+          VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$MANIFEST")"
+          if [[ -n "$TAG_VER" && "$TAG_VER" != "$VERSION" ]]; then
+            echo "::error::Tag version ($TAG_VER) != manifest version ($VERSION)" >&2
+            exit 1
+          fi
+          RELEASE_TAG="${ID#gode.}-v${VERSION}"
+          {
+            echo "plugin_dir=$PLUGIN_DIR"
+            echo "plugin_id=$ID"
+            echo "plugin_name=$NAME"
+            echo "version=$VERSION"
+            echo "release_tag=$RELEASE_TAG"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests
+        run: go test -race -count=1 ./pkg/... "./${{ steps.meta.outputs.plugin_dir }}/..."
+
+      - name: Package 5 platforms from tagged commit
+        env:
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          PLUGIN_DIR: ${{ steps.meta.outputs.plugin_dir }}
+        run: |
+          set -euo pipefail
+          BASE_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG}"
+          README_URL="https://raw.githubusercontent.com/${REPO}/main/${PLUGIN_DIR}/README.md"
+          ./scripts/package-plugin.sh "$PLUGIN_DIR" dist/plugin-release "$BASE_URL" "$README_URL"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          PLUGIN_ID: ${{ steps.meta.outputs.plugin_id }}
+          PLUGIN_NAME: ${{ steps.meta.outputs.plugin_name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          ASSETS=(dist/plugin-release/*.tar.gz dist/plugin-release/*.zip dist/plugin-release/SHA256SUMS.txt)
+          if gh release view "$RELEASE_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --repo "$REPO" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
+              --repo "$REPO" \
+              --title "${PLUGIN_NAME} v${VERSION}" \
+              --notes "Gode official plugin **${PLUGIN_NAME}** (\`${PLUGIN_ID}\`) v${VERSION}.
+
+All platform archives are SHA-256 verified automatically by Gode Marketplace."
+          fi
+
+      - name: Merge & push updated index.json to main
+        env:
+          PLUGIN_ID: ${{ steps.meta.outputs.plugin_id }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          cp dist/plugin-release/index.json /tmp/plugin-entry-index.json
+          git fetch origin main
+          git checkout -B main origin/main
+          python3 - /tmp/plugin-entry-index.json index.json <<'PY'
+          import json, os, sys
+          entry_doc = json.load(open(sys.argv[1], encoding="utf-8"))
+          target_path = sys.argv[2]
+          new_plugin = entry_doc["plugins"][0]
+          new_ver = new_plugin["versions"][0]
+          now_iso = entry_doc["generatedAt"]
+
+          def semver_key(v):
+              v = (v or "").lstrip("v")
+              main, _, pre = v.partition("-")
+              parts = [int(x) if x.isdigit() else 0 for x in (main.split(".") + ["0", "0", "0"])[:3]]
+              return (parts[0], parts[1], parts[2], 1 if not pre else 0, pre)
+
+          if os.path.exists(target_path):
+              merged = json.load(open(target_path, encoding="utf-8"))
+          else:
+              merged = {"schemaVersion": 1, "generatedAt": now_iso, "plugins": []}
+          merged["schemaVersion"] = 1
+          merged["generatedAt"] = now_iso
+          plugins = merged.get("plugins") or []
+          found = next((p for p in plugins if p.get("id") == new_plugin["id"]), None)
+          if found is None:
+              plugins.append(new_plugin)
+          else:
+              for k in ("name", "publisher", "category", "tags", "summary", "homepage", "readmeUrl"):
+                  if k in new_plugin:
+                      found[k] = new_plugin[k]
+              vers = [v for v in (found.get("versions") or []) if v.get("version") != new_ver["version"]]
+              vers.append(new_ver)
+              vers.sort(key=lambda x: semver_key(x.get("version", "")), reverse=True)
+              found["versions"] = vers
+              found["latest"] = vers[0]["version"]
+          plugins.sort(key=lambda x: (x.get("id") or "").lower())
+          merged["plugins"] = plugins
+          with open(target_path, "w", encoding="utf-8") as f:
+              json.dump(merged, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(registry): publish ${PLUGIN_ID} v${VERSION} [skip ci]"
+            git push origin main
+          fi

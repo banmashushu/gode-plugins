@@ -1,0 +1,172 @@
+{
+  "id": "gode.atlassian",
+  "name": "Atlassian Cloud (Confluence & Jira)",
+  "version": "0.1.0",
+  "publisher": "banmashushu",
+  "description": "在 Gode 内阅读 Confluence Cloud 技术文档、管理 Jira Cloud 工单，并一键建分支/Worktree 交给 AI 执行与自动跑测。",
+  "category": "collaboration",
+  "tags": [
+    "jira",
+    "confluence",
+    "atlassian",
+    "workflow",
+    "mcp"
+  ],
+  "homepage": "https://github.com/banmashushu/gode-plugins",
+  "engines": {
+    "gode": ">=0.6.13",
+    "protocol": 1
+  },
+  "runtime": {
+    "kind": "stdio-rpc",
+    "entry": {
+      "darwin-arm64": "bin/gode-plugin-atlassian-darwin-arm64",
+      "darwin-amd64": "bin/gode-plugin-atlassian-darwin-amd64",
+      "linux-amd64": "bin/gode-plugin-atlassian-linux-amd64",
+      "linux-arm64": "bin/gode-plugin-atlassian-linux-arm64",
+      "windows-amd64": "bin/gode-plugin-atlassian-windows-amd64.exe"
+    }
+  },
+  "permissions": [
+    "network:https://*.atlassian.net",
+    "network:https://auth.atlassian.com",
+    "network:https://api.atlassian.com",
+    "network:https://*.workers.dev",
+    "secrets:read-write",
+    "workspace:read",
+    "ai:invoke",
+    "workflow:run",
+    "mcp:register"
+  ],
+  "contributes": {
+    "sidebarViews": [
+      {
+        "id": "atlassian.explorer",
+        "title": "Atlassian",
+        "icon": "book"
+      }
+    ],
+    "commands": [
+      {
+        "id": "atlassian.oauthLogin",
+        "title": "Atlassian: 使用 OAuth 2.0 浏览器登录",
+        "category": "Atlassian"
+      },
+      {
+        "id": "atlassian.oauthSwitchSite",
+        "title": "Atlassian: 切换云端站点...",
+        "category": "Atlassian"
+      },
+      {
+        "id": "atlassian.oauthLogout",
+        "title": "Atlassian: 退出 OAuth 登录",
+        "category": "Atlassian"
+      },
+      {
+        "id": "atlassian.openIssue",
+        "title": "Atlassian: 打开 Jira 工单...",
+        "category": "Atlassian"
+      },
+      {
+        "id": "atlassian.searchDocs",
+        "title": "Atlassian: 搜索 Confluence 技术文档...",
+        "category": "Atlassian"
+      }
+    ],
+    "statusBar": [
+      {
+        "id": "atlassian.status",
+        "label": "Atlassian",
+        "alignment": "right"
+      }
+    ],
+    "urlHosts": [
+      "*.atlassian.net"
+    ],
+    "settingsActions": [
+      {
+        "id": "atlassian.oauthLogin",
+        "label": "使用 Atlassian 账号登录 (OAuth 2.0)",
+        "primary": true
+      },
+      {
+        "id": "atlassian.oauthSwitchSite",
+        "label": "切换站点"
+      },
+      {
+        "id": "atlassian.oauthLogout",
+        "label": "退出登录"
+      }
+    ],
+    "settingsSchema": [
+      {
+        "key": "authMode",
+        "label": "认证方式",
+        "type": "enum",
+        "default": "oauth2",
+        "options": [
+          "oauth2",
+          "api_token"
+        ],
+        "description": "推荐 oauth2（浏览器一键登录，自动刷新令牌）；也可切换为 api_token（邮箱 + API Token）"
+      },
+      {
+        "key": "oauthProxyURL",
+        "label": "OAuth 2.0 令牌代理地址（可选）",
+        "type": "url",
+        "placeholder": "https://gode-atlassian-oauth.banmashushu.workers.dev",
+        "description": "留空默认使用 Gode 官方无状态 Worker 代理；团队自托管可填写自己的 Worker URL",
+        "showWhen": {
+          "authMode": "oauth2"
+        }
+      },
+      {
+        "key": "siteURL",
+        "label": "Atlassian Cloud 站点地址",
+        "type": "url",
+        "placeholder": "https://your-org.atlassian.net",
+        "description": "Atlassian Cloud 主域名（OAuth 登录后自动识别；API Token 模式必填）",
+        "showWhen": {
+          "authMode": "api_token"
+        },
+        "required": true
+      },
+      {
+        "key": "email",
+        "label": "账号邮箱",
+        "type": "string",
+        "placeholder": "you@company.com",
+        "description": "登录 Atlassian Cloud 的邮箱地址",
+        "showWhen": {
+          "authMode": "api_token"
+        },
+        "required": true
+      },
+      {
+        "key": "apiToken",
+        "label": "API Token",
+        "type": "secret",
+        "placeholder": "保存在系统钥匙串或填写 $ATLASSIAN_API_TOKEN",
+        "description": "在 id.atlassian.com/manage-profile/security/api-tokens 创建",
+        "showWhen": {
+          "authMode": "api_token"
+        },
+        "required": true
+      },
+      {
+        "key": "defaultJQL",
+        "label": "默认 Jira 工单筛选 (JQL)",
+        "type": "string",
+        "default": "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC",
+        "description": "侧栏「指派给我」视图使用的默认 JQL"
+      },
+      {
+        "key": "confluenceSpaceKey",
+        "label": "优先 Confluence 空间 Key（可选）",
+        "type": "string",
+        "placeholder": "例如 ENG 或 ARCH",
+        "description": "留空则列出全部可访问空间"
+      }
+    ]
+  }
+}

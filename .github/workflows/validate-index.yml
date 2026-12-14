@@ -1,4 +1,4 @@
-name: Validate Registry Index
+name: Validate Registry & Plugins
 
 on:
   push:
@@ -8,8 +8,20 @@ on:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: auto
     steps:
       - uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test SDK & all plugins
+        run: go test -race -count=1 ./...
+
       - name: Validate index.json schema & SHA-256 format
         run: |
           python3 - <<'PY'

@@ -1,0 +1,8 @@
+name = "gode-atlassian-oauth"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+[vars]
+# Optional: restrict allowed loopback callback ports (comma-separated). Defaults to any 1024-65535 loopback port.
+ALLOWED_CALLBACK_PORTS = "41923"
