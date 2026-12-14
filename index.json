@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-14T03:01:19Z",
+  "generatedAt": "2026-12-14T03:06:55Z",
   "plugins": [
     {
       "id": "gode.atlassian",
@@ -36,28 +36,28 @@
           "artifacts": {
             "darwin-arm64": {
               "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.1.0/gode-plugin-atlassian_0.1.0_darwin-arm64.tar.gz",
-              "sha256": "822e7ac45a9e134629a6b0146c1f998df6f078d5177c03e474b9811a2cf582e7",
-              "size": 2767876
+              "sha256": "fbc7968bfdd923f5ef9da6a8909bcd4aeef101c9bf0543501b8efb54b50c4631",
+              "size": 2767603
             },
             "darwin-amd64": {
               "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.1.0/gode-plugin-atlassian_0.1.0_darwin-amd64.tar.gz",
-              "sha256": "06c38af647e1f23634208e313375398b8b1aaf28cecee7922d8a59ff53335555",
-              "size": 2963990
+              "sha256": "b9a055e24073617cd706de2c70a19e95506272d5bb62235aa1be0e833b8f9028",
+              "size": 2962307
             },
             "linux-amd64": {
               "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.1.0/gode-plugin-atlassian_0.1.0_linux-amd64.tar.gz",
-              "sha256": "36f4a7c93a8cc6d9735c5820010579b4fb60bb36f5f9992f775b0e2a2f2a2315",
-              "size": 2913361
+              "sha256": "bf4b3afd232634f2e2bc70dd3c6ec71c443b343c4dadffe41fa24896aa6f716d",
+              "size": 2913334
             },
             "linux-arm64": {
               "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.1.0/gode-plugin-atlassian_0.1.0_linux-arm64.tar.gz",
-              "sha256": "e723a2a6249bdfa210b2885bc09d5f156fdb48f82af5b1de54176fd96d50da77",
-              "size": 2665379
+              "sha256": "c970a98a173b67774544833bc4a92a433dc6da44656e755a29adf5803786e506",
+              "size": 2662270
             },
             "windows-amd64": {
               "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.1.0/gode-plugin-atlassian_0.1.0_windows-amd64.zip",
-              "sha256": "e4a06757bb060c629e38a0edc52a3d4755289c1c733c5bfcc0778f9ae38b5e56",
-              "size": 2961299
+              "sha256": "e88e4c3a047db8df9450ea2e41e6738e3536f3ee7b5601a22ea9530fa4481f28",
+              "size": 2961297
             }
           }
         }
