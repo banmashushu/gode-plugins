@@ -67,6 +67,32 @@ func (issue JiraIssue) originalEstimate() string {
 	return jiraTimeDuration(f.TimeTracking.OriginalEstimate, cmp.Or(f.TimeTracking.OriginalEstimateSeconds, f.TimeOriginalEstimate))
 }
 
+// Use the estimate shown on this issue. Never replace an explicit zero
+// or a partially logged issue's missing remainder with the original total.
+func (issue JiraIssue) worklogDefault() string {
+	f := &issue.Fields
+	tracking := &f.TimeTracking
+	display := strings.TrimSpace(tracking.RemainingEstimate)
+	seconds := cmp.Or(tracking.RemainingEstimateSeconds, f.TimeEstimate)
+	if display == "" && seconds == nil {
+		spent := cmp.Or(tracking.TimeSpentSeconds, f.TimeSpent)
+		if (spent != nil && *spent > 0) || strings.ContainsAny(tracking.TimeSpent, "123456789") {
+			return ""
+		}
+		display = tracking.OriginalEstimate
+		seconds = cmp.Or(tracking.OriginalEstimateSeconds, f.TimeOriginalEstimate)
+	}
+	if seconds != nil && (*seconds <= 0 || *seconds%60 != 0) {
+		return ""
+	}
+	// Keep Jira's day/week units when possible. Localized display strings
+	// can still be represented as hours and minutes using the numeric field.
+	if duration, err := parseWorklogDuration(display); err == nil {
+		return duration
+	}
+	return jiraTimeDuration("", seconds)
+}
+
 func (issue JiraIssue) timeSummary() string {
 	f := &issue.Fields
 	remaining := jiraTimeDuration(f.TimeTracking.RemainingEstimate, cmp.Or(f.TimeTracking.RemainingEstimateSeconds, f.TimeEstimate))
@@ -128,7 +154,7 @@ func (p *AtlassianPlugin) openTimeDocument(ctx context.Context, cl *CloudClient,
 		doc.Title = key + " · 预估与工时 " + issue.Fields.Summary
 		doc.Actions = []godeplugin.ActionButton{
 			{ID: "time_estimate", Label: "修改原始预估", Payload: key},
-			{ID: "time_log", Label: "登记工时", Primary: true, Payload: key},
+			{ID: "time_log", Label: "登记工时", Primary: true, Payload: key + "|" + issue.worklogDefault()},
 		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "%s\n\n[返回工单](%s) · [改动历史](%s)\n\n", issue.timeSummary(), jiraTimeURI("jira", key), jiraTimeURI("history", key))

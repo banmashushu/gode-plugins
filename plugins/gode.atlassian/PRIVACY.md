@@ -1,7 +1,7 @@
 # Gode IDE · Atlassian Cloud plugin privacy notice
 
 **Developer**  Chuan Zhang (banmashushu)  
-**Scope**  Gode IDE, Atlassian Cloud (Confluence & Jira) plugin v0.1.0–v0.3.1 and its default OAuth service<br>
+**Scope**  Gode IDE, Atlassian Cloud (Confluence & Jira) plugin v0.1.0–v0.3.2 and its default OAuth service<br>
 **Last updated**  December 14, 2026
 
 [中文说明](#中文说明)
@@ -36,7 +36,7 @@ Local settings persist until changed or removed. Downloaded media can remain on 
 ## 中文说明
 
 **开发者**  Chuan Zhang（banmashushu）  
-**适用范围**  Gode IDE、Atlassian Cloud 插件 v0.1.0–v0.3.1 及默认 OAuth 服务<br>
+**适用范围**  Gode IDE、Atlassian Cloud 插件 v0.1.0–v0.3.2 及默认 OAuth 服务<br>
 **更新日期**  2026 年 12 月 14 日
 
 ### 插件用途与数据流向

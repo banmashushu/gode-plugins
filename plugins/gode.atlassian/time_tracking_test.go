@@ -23,11 +23,12 @@ func timeTestClient(t *testing.T, handler http.HandlerFunc) *CloudClient {
 }
 
 func TestLogTimeFromJiraIssue(t *testing.T) {
-	var writes atomic.Int32
+	var reads, writes atomic.Int32
 	p := testContextPlugin(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/rest/api/3/issue/QA-42":
-			fmt.Fprint(w, `{"key":"QA-42","fields":{"summary":"Review"}}`)
+			reads.Add(1)
+			fmt.Fprint(w, `{"key":"QA-42","fields":{"summary":"Review","timetracking":{"originalEstimate":"4h","remainingEstimate":"4h"}}}`)
 		case r.Method == "GET" && r.URL.Path == "/rest/api/3/issue/QA-42/remotelink":
 			fmt.Fprint(w, `[{"object":{"title":"技术方案","url":"https://example.atlassian.net/wiki/spaces/Q/pages/82/Plan"}}]`)
 		case r.Method == "POST" && r.URL.Path == "/rest/api/3/issue/QA-42/worklog":
@@ -62,6 +63,9 @@ func TestLogTimeFromJiraIssue(t *testing.T) {
 	values := map[string]string{}
 	for _, f := range r.OpenPromptForm.Fields {
 		values[f.Key] = f.Default
+	}
+	if _, hasPicker := values["adjustEstimate"]; hasPicker || values["timeSpent"] != "4h" || reads.Load() != 1 {
+		t.Fatalf("expected 4h from the displayed issue without a picker or extra fetch: %v, reads=%d", values, reads.Load())
 	}
 	values["timeSpent"] = "45m"
 	result, err := submitForm(t, p, r.OpenPromptForm, values)
@@ -134,13 +138,16 @@ func timeLogPages(w http.ResponseWriter, r *http.Request) {
 }
 
 func TestJiraTimeDocumentListsWorklogsAndExposesForms(t *testing.T) {
+	var reads atomic.Int32
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /rest/api/3/issue/QA-42", func(w http.ResponseWriter, r *http.Request) {
+		reads.Add(1)
 		fmt.Fprint(w, `{"key":"QA-42","fields":{"summary":"Review","timeoriginalestimate":10800,"timeestimate":5400,"timespent":5400}}`)
 	})
 	mux.HandleFunc("GET /rest/api/3/issue/QA-42/worklog", timeLogPages)
 	cl := timeTestClient(t, mux.ServeHTTP)
-	doc, err := (&AtlassianPlugin{client: cl}).OpenDocument(t.Context(), godeplugin.DocumentOpenParams{URI: testTimeURI})
+	p := &AtlassianPlugin{client: cl}
+	doc, err := p.OpenDocument(t.Context(), godeplugin.DocumentOpenParams{URI: testTimeURI})
 	if err != nil || doc.URI != testTimeURI {
 		t.Fatalf("open time document = %+v, %v", doc, err)
 	}
@@ -155,10 +162,23 @@ func TestJiraTimeDocumentListsWorklogsAndExposesForms(t *testing.T) {
 	if strings.Index(md, "Lin") >= strings.Index(md, "Ada") {
 		t.Errorf("expected latest log first in %q", md)
 	}
-	for _, id := range []string{"time_estimate", "time_log", "time_edit", "refresh"} {
+	for _, id := range []string{"time_estimate", "time_edit", "refresh"} {
 		if !slices.ContainsFunc(doc.Actions, func(a godeplugin.ActionButton) bool { return a.ID == id && a.Payload == "QA-42" }) {
 			t.Errorf("missing action %s in %+v", id, doc.Actions)
 		}
+	}
+	i := slices.IndexFunc(doc.Actions, func(a godeplugin.ActionButton) bool { return a.ID == "time_log" && a.Primary })
+	if i < 0 {
+		t.Fatal("missing primary worklog action")
+	}
+	r, err := p.ExecuteAction(t.Context(), godeplugin.ActionExecuteParams{ActionID: "time_log", DocumentURI: doc.URI, Payload: doc.Actions[i].Payload})
+	if err != nil || r.OpenPromptForm == nil || r.OpenPromptForm.Payload != "QA-42" || reads.Load() != 1 {
+		t.Fatalf("open worklog from time document: %+v %v, reads=%d", r, err, reads.Load())
+	}
+	if !slices.ContainsFunc(r.OpenPromptForm.Fields, func(f godeplugin.PromptFormField) bool {
+		return f.Key == "timeSpent" && f.Default == "1h 30m" && f.Type == "string" && f.Required
+	}) {
+		t.Fatalf("expected editable remaining time, got %+v", r.OpenPromptForm.Fields)
 	}
 }
 
@@ -235,34 +255,71 @@ func TestJiraTimeEstimateAcceptsExplicitZeroAndSurfacesPermissionErrors(t *testi
 	}
 }
 
+func TestJiraTimeLogFromKeyOnlyAction(t *testing.T) {
+	// Already-open tabs from earlier versions only send the issue key.
+	for _, tc := range []struct{ name, fields, want string }{
+		{"remaining before original", `{"timetracking":{"originalEstimate":"2d","remainingEstimate":"1d 2h","timeSpent":"6h"}}`, "1d 2h"},
+		{"localized duration", `{"timetracking":{"remainingEstimate":"4 小时","remainingEstimateSeconds":14400}}`, "4h"},
+		{"original only", `{"timeoriginalestimate":14400}`, "4h"},
+		{"zero remaining", `{"timeoriginalestimate":14400,"timeestimate":0}`, ""},
+		{"zero text", `{"timetracking":{"originalEstimate":"4h","remainingEstimate":"0m"}}`, ""},
+		{"spent without remaining", `{"timeoriginalestimate":14400,"timespent":3600}`, ""},
+		{"not whole minutes", `{"timeestimate":75}`, ""},
+		{"missing estimates", `{}`, ""},
+		{"cannot fetch issue", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cl := timeTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/rest/api/3/issue/QA-42" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+				}
+				if tc.fields == "" {
+					http.Error(w, "unavailable", http.StatusForbidden)
+					return
+				}
+				fmt.Fprintf(w, `{"key":"QA-42","fields":%s}`, tc.fields)
+			})
+			form := openTimeTestForm(t, cl, "time_log")
+			if !slices.ContainsFunc(form.Fields, func(f godeplugin.PromptFormField) bool {
+				return f.Key == "timeSpent" && f.Default == tc.want && f.Required
+			}) {
+				t.Fatalf("want default %q, got %+v", tc.want, form.Fields)
+			}
+		})
+	}
+}
+
 func TestJiraTimeLogSendsDurationLocalStartCommentAndAdjustment(t *testing.T) {
 	var writes atomic.Int32
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /rest/api/3/issue/QA-42", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"key":"QA-42","fields":{"timeestimate":5400}}`)
+	})
 	mux.HandleFunc("POST /rest/api/3/issue/QA-42/worklog", func(w http.ResponseWriter, r *http.Request) {
-		writes.Add(1)
+		n := writes.Add(1)
 		var body map[string]json.RawMessage
 		err := json.NewDecoder(r.Body).Decode(&body)
 		start := time.Date(2026, 9, 4, 12, 30, 0, 0, time.Local).Format("2006-01-02T15:04:05.000-0700")
 		if err != nil || string(body["timeSpent"]) != `"1h 30m"` || string(body["started"]) != fmt.Sprintf("%q", start) || len(body["timeSpentSeconds"]) != 0 {
 			t.Errorf("invalid worklog %s, %v", body, err)
 		}
-		switch r.URL.Query().Get("adjustEstimate") {
-		case "auto":
+		if r.URL.Query().Get("adjustEstimate") != "auto" {
+			t.Errorf("expected automatic adjustment, got %s", r.URL.RawQuery)
+		}
+		if n == 1 {
 			if ADFToMarkdown(body["comment"], nil) != "Review fixes" || !strings.Contains(string(body["comment"]), `"type":"doc"`) {
 				t.Errorf("missing ADF comment %s", body)
 			}
-		case "leave":
-			if len(body["comment"]) != 0 {
-				t.Errorf("empty comment must be omitted %s", body)
-			}
-		default:
-			t.Errorf("unknown adjustment %s", r.URL.RawQuery)
+		} else if len(body["comment"]) != 0 {
+			t.Errorf("empty comment must be omitted %s", body)
 		}
 		w.WriteHeader(http.StatusCreated)
 	})
 	cl := timeTestClient(t, mux.ServeHTTP)
 	form := openTimeTestForm(t, cl, "time_log")
-	submitTimeTestForm(t, cl, form, map[string]string{"timeSpent": "1h 30m", "started": "2026-09-04 12:30", "comment": "Review fixes"})
+	// Confirm the prefilled duration without typing a replacement.
+	submitTimeTestForm(t, cl, form, map[string]string{"started": "2026-09-04 12:30", "comment": "Review fixes"})
+	// A form left open across a plugin upgrade must still use auto.
 	submitTimeTestForm(t, cl, form, map[string]string{"timeSpent": "1h 30m", "started": "2026-09-04 12:30", "adjustEstimate": "保持不变", "comment": "  "})
 	if writes.Load() != 2 {
 		t.Errorf("got %d writes", writes.Load())
@@ -274,20 +331,21 @@ func TestJiraTimeRejectsInvalidSubmissionsBeforeWriting(t *testing.T) {
 		t.Errorf("invalid submission triggered %s %s", r.Method, r.URL)
 	})
 	for _, tc := range []struct {
-		id, key, duration, started, adjust string
+		id, key, duration, started string
 	}{
-		{"time_estimate_submit", "QA-42", "", "", ""},
-		{"time_estimate_submit", "QA-42", "-30m", "", ""},
-		{"time_estimate_submit", "QA-42", "3", "", ""},
-		{"time_estimate_submit", "QA-42", "2m2m", "", ""},
-		{"time_estimate_submit", "QA-43", "1h", "", ""},
-		{"time_log_submit", "QA-42", "0m", "2026-09-04 12:30", "自动调整"},
-		{"time_log_submit", "QA-42", "1h", "2026-02-30 12:30", "自动调整"},
-		{"time_log_submit", "QA-42", "1h", "2026-09-04 12:30", "spoofed"},
+		{"time_estimate_submit", "QA-42", "", ""},
+		{"time_estimate_submit", "QA-42", "-30m", ""},
+		{"time_estimate_submit", "QA-42", "3", ""},
+		{"time_estimate_submit", "QA-42", "2m2m", ""},
+		{"time_estimate_submit", "QA-43", "1h", ""},
+		{"time_log_submit", "QA-42", "0m", "2026-09-04 12:30"},
+		{"time_log_submit", "QA-42", "1h", "2026-02-30 12:30"},
+		{"time_log_submit", "QA-42", "", "2026-09-04 12:30"},
+		{"time_log_submit", "QA-42|4h", "1h", "2026-09-04 12:30"},
 	} {
 		res, err := NewAtlassianPlugin().executeTimeAction(t.Context(), cl, godeplugin.ActionExecuteParams{
 			ActionID: tc.id, Payload: tc.key, DocumentURI: testTimeURI,
-			FormValues: map[string]string{"originalEstimate": tc.duration, "timeSpent": tc.duration, "started": tc.started, "adjustEstimate": tc.adjust},
+			FormValues: map[string]string{"originalEstimate": tc.duration, "timeSpent": tc.duration, "started": tc.started},
 		})
 		if err == nil || strings.Contains(err.Error(), "未知操作") || res.RefreshDocument {
 			t.Errorf("invalid submit %+v returned %+v, %v", tc, res, err)
@@ -313,7 +371,7 @@ func TestJiraTimeEditVerifiesOwnWorklogAndOnlyUpdatesDuration(t *testing.T) {
 		writes.Add(1)
 		var body map[string]any
 		err := json.NewDecoder(r.Body).Decode(&body)
-		if r.PathValue("id") != "22" || r.URL.Query().Get("adjustEstimate") != "leave" || err != nil || len(body) != 1 || body["timeSpent"] != "45m" {
+		if r.PathValue("id") != "22" || r.URL.Query().Get("adjustEstimate") != "auto" || err != nil || len(body) != 1 || body["timeSpent"] != "45m" {
 			t.Errorf("unexpected worklog edit %s %v %v", r.URL, body, err)
 		}
 		fmt.Fprint(w, `{"id":"22","timeSpentSeconds":2700}`)
@@ -322,6 +380,9 @@ func TestJiraTimeEditVerifiesOwnWorklogAndOnlyUpdatesDuration(t *testing.T) {
 	form := openTimeTestForm(t, cl, "time_edit")
 	var option string
 	for _, f := range form.Fields {
+		if f.Key == "adjustEstimate" || (f.Key == "timeSpent" && f.Default != "") {
+			t.Fatalf("unexpected adjustment picker or new-log default in edit form: %+v", f)
+		}
 		if f.Key == "worklog" && f.Type == "enum" && f.Required && f.Default == "" && len(f.Options) == 1 {
 			option = f.Options[0]
 		}
@@ -329,7 +390,7 @@ func TestJiraTimeEditVerifiesOwnWorklogAndOnlyUpdatesDuration(t *testing.T) {
 	if !strings.Contains(option, "22") || !strings.Contains(option, "1h") || strings.Contains(option, "21 ·") {
 		t.Fatalf("expected an explicit choice of only my log: %+v", form)
 	}
-	submitTimeTestForm(t, cl, form, map[string]string{"timeSpent": "45m", "worklog": option, "adjustEstimate": "保持不变", "comment": "must not replace", "started": "2020-01-01 00:00"})
+	submitTimeTestForm(t, cl, form, map[string]string{"timeSpent": "45m", "worklog": option, "comment": "must not replace", "started": "2020-01-01 00:00"})
 	if writes.Load() != 1 {
 		t.Fatalf("expected one update, got %d", writes.Load())
 	}
@@ -337,7 +398,7 @@ func TestJiraTimeEditVerifiesOwnWorklogAndOnlyUpdatesDuration(t *testing.T) {
 	for _, picked := range []string{option, strings.Replace(option, "22", "21", 1), "../22", ""} {
 		res, err := NewAtlassianPlugin().executeTimeAction(t.Context(), cl, godeplugin.ActionExecuteParams{
 			ActionID: form.SubmitActionID, Payload: form.Payload, DocumentURI: form.DocumentURI,
-			FormValues: map[string]string{"timeSpent": "45m", "worklog": picked, "adjustEstimate": "自动调整"},
+			FormValues: map[string]string{"timeSpent": "45m", "worklog": picked},
 		})
 		if err == nil || res.RefreshDocument || writes.Load() != 1 {
 			t.Errorf("unsafe edit %q: %+v %v, writes=%d", picked, res, err, writes.Load())
@@ -365,7 +426,7 @@ func TestJiraTimeEditRejectsOtherAuthorsEvenWithMatchingOption(t *testing.T) {
 		}
 		_, err := NewAtlassianPlugin().executeTimeAction(t.Context(), cl, godeplugin.ActionExecuteParams{
 			ActionID: form.SubmitActionID, Payload: form.Payload, DocumentURI: form.DocumentURI,
-			FormValues: map[string]string{"worklog": f.Options[0], "timeSpent": "45m", "adjustEstimate": "自动调整"},
+			FormValues: map[string]string{"worklog": f.Options[0], "timeSpent": "45m"},
 		})
 		if err == nil {
 			t.Fatal("edit accepted another author's worklog")

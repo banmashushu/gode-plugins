@@ -13,11 +13,7 @@ import (
 	"github.com/banmashushu/gode-plugins/pkg/godeplugin"
 )
 
-const (
-	jiraTimeInput     = "2006-01-02 15:04"
-	jiraTimeAutomatic = "自动调整"
-	jiraTimeLeave     = "保持不变"
-)
+const jiraTimeInput = "2006-01-02 15:04"
 
 // Keep site-defined day/week lengths on Jira's side. Unitless input is
 // ambiguous because the default unit can be changed by an administrator.
@@ -32,9 +28,28 @@ func parseJiraDuration(input string) (string, error) {
 	return strings.Join(strings.Fields(strings.Join(parts[1:], " ")), " "), nil
 }
 
+func parseWorklogDuration(input string) (string, error) {
+	duration, err := parseJiraDuration(input)
+	if err != nil {
+		return "", err
+	}
+	if !strings.ContainsAny(duration, "123456789") {
+		return "", fmt.Errorf("工时必须大于零")
+	}
+	return duration, nil
+}
+
 func (p *AtlassianPlugin) executeTimeAction(ctx context.Context, cl *CloudClient, params godeplugin.ActionExecuteParams) (godeplugin.ActionExecuteResult, error) {
 	var res godeplugin.ActionExecuteResult
-	key := strings.ToUpper(strings.TrimSpace(params.Payload))
+	key := params.Payload
+	var suggested string
+	var hasDefault bool
+	if params.ActionID == "time_log" {
+		// Only the open action carries a suggested duration. Submissions
+		// still require the plain issue key and the user's form values.
+		key, suggested, hasDefault = strings.Cut(key, "|")
+	}
+	key = strings.ToUpper(strings.TrimSpace(key))
 	source := jiraTimeURI("time", key)
 	if (params.ActionID == "time_log" || params.ActionID == "time_log_submit") && params.DocumentURI == jiraTimeURI("jira", key) {
 		source = params.DocumentURI
@@ -58,13 +73,22 @@ func (p *AtlassianPlugin) executeTimeAction(ctx context.Context, cl *CloudClient
 		res.OpenPromptForm = form
 		return res, nil
 	case "time_log":
+		if hasDefault {
+			suggested, _ = parseWorklogDuration(suggested)
+		} else if issue, err := cl.jiraTimeIssue(ctx, key); err == nil {
+			// Tabs opened before the upgrade only send a key. A failed
+			// lookup must not prevent entering a duration manually.
+			suggested = issue.worklogDefault()
+		}
 		form.Title = key + " · 登记工时"
-		form.Description = "默认由 Jira 从剩余预估中扣除本次工时。"
+		form.Description = "登记后，Jira 会自动扣减剩余预估。"
+		if suggested != "" {
+			form.Description = "已按预估填入时长，可修改。登记后 Jira 会自动扣减剩余预估。"
+		}
 		form.SubmitLabel = "确认登记"
 		form.Fields = []godeplugin.PromptFormField{
-			{Key: "timeSpent", Label: "本次工时", Type: "string", Placeholder: "1h 30m", Required: true},
+			{Key: "timeSpent", Label: "本次工时", Type: "string", Default: suggested, Placeholder: "例如 1h 30m", Required: true},
 			{Key: "started", Label: "开始时间（本地时间）", Type: "string", Default: time.Now().Format(jiraTimeInput), Placeholder: "YYYY-MM-DD HH:MM", Required: true},
-			jiraAdjustmentField(),
 			{Key: "comment", Label: "工作说明（可选）", Type: "multiline"},
 		}
 		res.OpenPromptForm = form
@@ -79,12 +103,11 @@ func (p *AtlassianPlugin) executeTimeAction(ctx context.Context, cl *CloudClient
 			return res, nil
 		}
 		form.Title = key + " · 修改我的工时"
-		form.Description = "只替换所选记录的时长。默认由 Jira 按差额调整剩余预估。"
+		form.Description = "只修改所选记录的时长。Jira 会按差额自动调整剩余预估。"
 		form.SubmitLabel = "保存工时"
 		form.Fields = []godeplugin.PromptFormField{
 			{Key: "worklog", Label: "选择记录（编号、开始时间、原时长）", Type: "enum", Options: opts, Required: true},
-			{Key: "timeSpent", Label: "修改后的时长", Type: "string", Placeholder: "1h 30m", Required: true},
-			jiraAdjustmentField(),
+			{Key: "timeSpent", Label: "修改后的时长", Type: "string", Placeholder: "例如 1h 30m", Required: true},
 		}
 		res.OpenPromptForm = form
 		return res, nil
@@ -121,12 +144,6 @@ func (p *AtlassianPlugin) executeTimeAction(ctx context.Context, cl *CloudClient
 	}
 	res.InvalidateDocumentPrefixes = []string{other, jiraTimeURI("history", key), pluginRoot + "plan/" + key, pluginRoot + "workload/"}
 	return res, nil
-}
-
-func jiraAdjustmentField() godeplugin.PromptFormField {
-	return godeplugin.PromptFormField{
-		Key: "adjustEstimate", Label: "剩余预估", Type: "enum", Default: jiraTimeAutomatic, Options: []string{jiraTimeAutomatic, jiraTimeLeave}, Required: true,
-	}
 }
 
 func (log jiraWorklog) option() string {
@@ -181,21 +198,9 @@ func (cl *CloudClient) checkedWorklogPath(ctx context.Context, base, selected st
 }
 
 func (cl *CloudClient) saveJiraWorklog(ctx context.Context, key string, values map[string]string, edit bool) error {
-	duration, err := parseJiraDuration(values["timeSpent"])
+	duration, err := parseWorklogDuration(values["timeSpent"])
 	if err != nil {
 		return err
-	}
-	if !strings.ContainsAny(duration, "123456789") {
-		return fmt.Errorf("工时必须大于零")
-	}
-	var adjust string
-	switch values["adjustEstimate"] {
-	case jiraTimeAutomatic:
-		adjust = "auto"
-	case jiraTimeLeave:
-		adjust = "leave"
-	default:
-		return fmt.Errorf("请选择如何调整剩余预估")
 	}
 	method := http.MethodPost
 	path := "/rest/api/3/issue/" + url.PathEscape(key) + "/worklog"
@@ -217,7 +222,7 @@ func (cl *CloudClient) saveJiraWorklog(ctx context.Context, key string, values m
 			body["comment"] = MarkdownToSimpleADF(comment)
 		}
 	}
-	if err := cl.doJSON(ctx, method, path+"?adjustEstimate="+adjust, body, nil); err != nil {
+	if err := cl.doJSON(ctx, method, path+"?adjustEstimate=auto", body, nil); err != nil {
 		return fmt.Errorf("工时保存失败，请检查项目工时权限。%w", err)
 	}
 	return nil
