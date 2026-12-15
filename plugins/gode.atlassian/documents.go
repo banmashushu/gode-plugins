@@ -244,6 +244,7 @@ func (p *AtlassianPlugin) openJiraDocument(ctx context.Context, cl *CloudClient,
 			{ID: "run_task", Label: "一键执行任务", Primary: true, Icon: "play", Payload: issue.Key},
 			{ID: "send_to_ai", Label: "发送到 AI 对话", Icon: "chat", Payload: issue.Key},
 			{ID: "transition", Label: "变更状态", Payload: issue.Key},
+			{ID: "time_log", Label: "登记工时", Icon: "clock", Payload: issue.Key},
 			{ID: "add_comment", Label: "添加评论", Payload: issue.Key},
 			{ID: "atlassian.workload", Label: "查看排期", Icon: "calendar"},
 			{ID: "refresh", Label: "刷新", Payload: issue.Key},
@@ -254,8 +255,33 @@ func (p *AtlassianPlugin) openJiraDocument(ctx context.Context, cl *CloudClient,
 	}
 	addJiraTimeDetails(&doc, issue)
 	doc.Details = issueDetails(issue)
+	doc.Details.ProgressActionID = "time_log"
+	addJiraParent(&doc, issue, cl.SiteURL)
 	cl.documents.put(doc)
 	return doc, nil
+}
+
+// Parent navigation belongs to the issue, not the list of plans attached to AI.
+// Keep a link in the body even when the details pane is closed.
+func addJiraParent(doc *godeplugin.DocumentView, issue JiraIssue, siteURL string) {
+	parent := issue.Fields.Parent
+	if parent == nil {
+		return
+	}
+	key := strings.ToUpper(strings.TrimSpace(parent.Key))
+	if !jiraKeyExactRe.MatchString(key) || strings.EqualFold(key, issue.Key) {
+		return
+	}
+	link := godeplugin.LinkedItem{
+		ID: key, Title: "父任务 · " + key, Subtitle: strings.TrimSpace(parent.Fields.Summary),
+		DocumentURI: jiraTimeURI("jira", key), ExternalURL: siteURL + "/browse/" + key, SidebarTab: "jira",
+	}
+	doc.Details.Related = append(doc.Details.Related, link)
+	label := key
+	if link.Subtitle != "" {
+		label += " · " + jiraTimeText(link.Subtitle)
+	}
+	doc.MarkdownBody = fmt.Sprintf("**父任务** [%s](%s)\n\n%s", label, link.DocumentURI, doc.MarkdownBody)
 }
 
 func (p *AtlassianPlugin) openConfluenceDocument(ctx context.Context, cl *CloudClient, pageID string) (godeplugin.DocumentView, error) {

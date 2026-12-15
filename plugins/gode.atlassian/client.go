@@ -310,6 +310,9 @@ func (c *CloudClient) doJSON(ctx context.Context, method, path string, reqBody a
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			if resp.StatusCode == http.StatusBadRequest && method == http.MethodPost && strings.HasSuffix(path, "/transitions") {
+				return transitionValidationError(respBytes)
+			}
 			msg := truncateRunes(strings.TrimSpace(string(respBytes)), 400)
 			return fmt.Errorf("Atlassian API %s %s 返回 %d: %s", method, path, resp.StatusCode, msg)
 		}
@@ -450,6 +453,7 @@ type JiraIssue struct {
 			} `json:"fields"`
 		} `json:"parent"`
 		Status struct {
+			ID             string `json:"id"`
 			Name           string `json:"name"`
 			StatusCategory struct {
 				Key  string `json:"key"`
@@ -457,9 +461,11 @@ type JiraIssue struct {
 			} `json:"statusCategory"`
 		} `json:"status"`
 		Priority *struct {
+			ID   string `json:"id"`
 			Name string `json:"name"`
 		} `json:"priority"`
 		IssueType struct {
+			ID   string `json:"id"`
 			Name string `json:"name"`
 		} `json:"issuetype"`
 		Assignee *JiraUser `json:"assignee"`
@@ -501,10 +507,12 @@ type JiraRemoteLink struct {
 }
 
 type JiraTransition struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	To   struct {
-		Name string `json:"name"`
+	ID     string                         `json:"id"`
+	Name   string                         `json:"name"`
+	Fields map[string]jiraTransitionField `json:"fields"`
+	To     struct {
+		Name           string               `json:"name"`
+		StatusCategory struct{ Key string } `json:"statusCategory"`
 	} `json:"to"`
 }
 
@@ -574,13 +582,16 @@ func (c *CloudClient) GetJiraTransitions(ctx context.Context, key string) ([]Jir
 	var out struct {
 		Transitions []JiraTransition `json:"transitions"`
 	}
-	err := c.doJSON(ctx, http.MethodGet, "/rest/api/3/issue/"+url.PathEscape(key)+"/transitions", nil, &out)
+	err := c.doJSON(ctx, http.MethodGet, "/rest/api/3/issue/"+url.PathEscape(key)+"/transitions?expand=transitions.fields", nil, &out)
 	return out.Transitions, err
 }
 
-func (c *CloudClient) TransitionJiraIssue(ctx context.Context, key, transitionID string) error {
+func (c *CloudClient) transitionJiraIssue(ctx context.Context, key, transitionID string, fields map[string]any) error {
 	payload := map[string]any{
 		"transition": map[string]string{"id": transitionID},
+	}
+	if len(fields) > 0 {
+		payload["fields"] = fields
 	}
 	err := c.doJSON(ctx, http.MethodPost, "/rest/api/3/issue/"+url.PathEscape(key)+"/transitions", payload, nil)
 	if err == nil {

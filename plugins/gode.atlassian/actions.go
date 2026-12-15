@@ -149,10 +149,6 @@ func (p *AtlassianPlugin) ExecuteAction(ctx context.Context, params godeplugin.A
 		res, err := p.executeTimeAction(ctx, cl, params)
 		if err == nil && res.RefreshDocument {
 			cl.documents.clear()
-			key := strings.TrimPrefix(params.DocumentURI, pluginRoot+"time/")
-			if jiraKeyExactRe.MatchString(key) {
-				res.InvalidateDocumentPrefixes = []string{pluginRoot + "jira/" + key, pluginRoot + "history/" + key, pluginRoot + "plan/" + key, pluginRoot + "workload/"}
-			}
 		}
 		return res, err
 	}
@@ -199,7 +195,7 @@ func (p *AtlassianPlugin) ExecuteAction(ctx context.Context, params godeplugin.A
 	case "transition":
 		key := resolveIssueKey(params)
 		return p.buildTransitionForm(ctx, cl, key)
-	case "transition_submit":
+	case "transition_submit", "transition_fields_submit":
 		return p.submitTransition(ctx, cl, params)
 	case "add_comment", "post_workflow_summary":
 		key := resolveIssueKey(params)
@@ -351,51 +347,6 @@ func (p *AtlassianPlugin) buildConfluenceInvokeAI(ctx context.Context, cl *Cloud
 			},
 			AutoSend: false,
 		},
-	}, nil
-}
-
-func (p *AtlassianPlugin) buildTransitionForm(ctx context.Context, cl *CloudClient, key string) (godeplugin.ActionExecuteResult, error) {
-	trs, err := cl.GetJiraTransitions(ctx, key)
-	if err != nil {
-		return godeplugin.ActionExecuteResult{Toast: "获取状态列表失败：" + err.Error(), ToastTone: "error"}, nil
-	}
-	if len(trs) == 0 {
-		return godeplugin.ActionExecuteResult{Toast: "该工单暂无可用状态转换", ToastTone: "info"}, nil
-	}
-	opts := make([]string, 0, len(trs))
-	for _, tr := range trs {
-		opts = append(opts, fmt.Sprintf("%s:%s (%s)", tr.ID, tr.Name, tr.To.Name))
-	}
-	return godeplugin.ActionExecuteResult{
-		OpenPromptForm: &godeplugin.PromptFormSpec{
-			Title:          fmt.Sprintf("变更 %s 状态", key),
-			SubmitLabel:    "确认变更",
-			SubmitActionID: "transition_submit",
-			DocumentURI:    "gode-plugin://" + pluginID + "/jira/" + key,
-			Payload:        key,
-			Fields: []godeplugin.PromptFormField{
-				{Key: "transition", Label: "目标状态", Type: "enum", Default: opts[0], Options: opts, Required: true},
-			},
-		},
-	}, nil
-}
-
-func (p *AtlassianPlugin) submitTransition(ctx context.Context, cl *CloudClient, params godeplugin.ActionExecuteParams) (godeplugin.ActionExecuteResult, error) {
-	key := resolveIssueKey(params)
-	raw := strings.TrimSpace(params.FormValues["transition"])
-	trID := strings.SplitN(raw, ":", 2)[0]
-	if trID == "" {
-		return godeplugin.ActionExecuteResult{Toast: "请选择目标状态", ToastTone: "warn"}, nil
-	}
-	if err := cl.TransitionJiraIssue(ctx, key, trID); err != nil {
-		return godeplugin.ActionExecuteResult{Toast: "状态变更失败：" + err.Error(), ToastTone: "error"}, nil
-	}
-	return godeplugin.ActionExecuteResult{
-		Toast:                      fmt.Sprintf("%s 状态已更新", key),
-		InvalidateDocumentPrefixes: []string{pluginRoot + "history/" + key, pluginRoot + "workload/"},
-		ToastTone:                  "ok",
-		RefreshDocument:            true,
-		RefreshView:                true,
 	}, nil
 }
 

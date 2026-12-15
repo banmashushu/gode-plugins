@@ -22,6 +22,69 @@ func timeTestClient(t *testing.T, handler http.HandlerFunc) *CloudClient {
 	return NewCloudClient(srv.URL, "test@example.invalid", "mock")
 }
 
+func TestLogTimeFromJiraIssue(t *testing.T) {
+	var writes atomic.Int32
+	p := testContextPlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/rest/api/3/issue/QA-42":
+			fmt.Fprint(w, `{"key":"QA-42","fields":{"summary":"Review"}}`)
+		case r.Method == "GET" && r.URL.Path == "/rest/api/3/issue/QA-42/remotelink":
+			fmt.Fprint(w, `[{"object":{"title":"技术方案","url":"https://example.atlassian.net/wiki/spaces/Q/pages/82/Plan"}}]`)
+		case r.Method == "POST" && r.URL.Path == "/rest/api/3/issue/QA-42/worklog":
+			writes.Add(1)
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["timeSpent"] != "45m" || r.URL.Query().Get("adjustEstimate") != "auto" {
+				t.Errorf("unexpected entry %v: %v", body, err)
+			}
+			w.WriteHeader(http.StatusCreated)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+		}
+	})
+	uri := pluginRoot + "jira/QA-42"
+	doc, err := p.OpenDocument(t.Context(), godeplugin.DocumentOpenParams{URI: uri})
+	if err != nil {
+		t.Fatal(err)
+	}
+	action := slices.IndexFunc(doc.Actions, func(b godeplugin.ActionButton) bool { return b.ID == "time_log" && b.Label == "登记工时" })
+	if action < 0 {
+		t.Fatal("missing direct worklog action on issue")
+	}
+	button := doc.Actions[action]
+	data, _ := json.Marshal(doc.Details)
+	if !strings.Contains(string(data), `"progressActionId":"time_log"`) {
+		t.Fatalf("progress action missing: %s", data)
+	}
+	r, err := p.ExecuteAction(t.Context(), godeplugin.ActionExecuteParams{ActionID: button.ID, DocumentURI: uri, Payload: button.Payload})
+	if err != nil || r.OpenPromptForm == nil || r.OpenPromptForm.DocumentURI != uri || writes.Load() != 0 {
+		t.Fatalf("open worklog: %+v %v", r, err)
+	}
+	values := map[string]string{}
+	for _, f := range r.OpenPromptForm.Fields {
+		values[f.Key] = f.Default
+	}
+	values["timeSpent"] = "45m"
+	result, err := submitForm(t, p, r.OpenPromptForm, values)
+	if err != nil || writes.Load() != 1 || !result.RefreshDocument || !result.RefreshView {
+		t.Fatalf("expected one worklog and refresh: %+v, %v", result, err)
+	}
+	for _, path := range []string{"time/QA-42", "history/QA-42", "workload/"} {
+		if !slices.Contains(result.InvalidateDocumentPrefixes, pluginRoot+path) {
+			t.Errorf("stale document %s", path)
+		}
+	}
+	for _, id := range []string{"time_estimate_submit", "time_edit_submit", "time_log_submit"} {
+		key := "QA-42"
+		if id == "time_log_submit" {
+			key = "QA-43"
+		}
+		_, err := p.ExecuteAction(t.Context(), godeplugin.ActionExecuteParams{ActionID: id, DocumentURI: uri, Payload: key, FormValues: values})
+		if err == nil || writes.Load() != 1 {
+			t.Errorf("invalid form allowed: %s %v", id, err)
+		}
+	}
+}
+
 func TestJiraIssueLoadsTimeFields(t *testing.T) {
 	cl := timeTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		fields := strings.Split(r.URL.Query().Get("fields"), ",")

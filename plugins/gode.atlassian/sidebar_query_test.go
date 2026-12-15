@@ -14,6 +14,49 @@ import (
 	"github.com/banmashushu/gode-plugins/pkg/godeplugin"
 )
 
+func TestJiraFiltersUseIDsWithLocalizedLabels(t *testing.T) {
+	reqs := make(chan string, 3)
+	p := sidebarPlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ JQL string }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		reqs <- req.JQL
+		io.WriteString(w, `{"issues":[{"key":"QA-1","fields":{"issuetype":{"id":"12001","name":"子任务","subtask":true},"status":{"id":"14","name":"正在进行"},"priority":{"id":"4","name":"次要"}}}],"isLast":true}`)
+	}, nil)
+	initial := querySidebar(t, p, `{"filterId":"my_open","options":{}}`)
+	<-reqs
+	want := map[string]godeplugin.ViewFilter{"issuetype": {ID: "12001", Label: "子任务"}, "status": {ID: "14", Label: "正在进行"}, "priority": {ID: "4", Label: "次要"}}
+	for _, f := range initial.Controls.Fields {
+		if opt, ok := want[f.ID]; ok {
+			if len(f.Options) != 1 || f.Options[0] != opt {
+				t.Errorf("%s options: %+v", f.ID, f.Options)
+			}
+			delete(want, f.ID)
+		}
+	}
+	if len(want) != 0 {
+		t.Errorf("missing facets %v", want)
+	}
+	for _, facets := range []string{`{"status":["14"],"priority":["4"],"issuetype":["12001"]}`, `{"status":["正在进行"],"priority":["次要"],"issuetype":["子任务"]}`} {
+		querySidebar(t, p, `{"filterId":"my_open","options":{"facets":`+facets+`}}`)
+		jql := <-reqs
+		for _, clause := range []string{"assignee = currentUser()", "statusCategory != Done", `status in ("14")`, `priority in ("4")`, `issuetype in ("12001")`} {
+			if !strings.Contains(jql, clause) {
+				t.Errorf("missing %s in %s", clause, jql)
+			}
+		}
+	}
+}
+
+func TestLegacySubtaskFilterBeforeDiscovery(t *testing.T) {
+	req := godeplugin.ViewQueryParams{FilterID: "my_open", Options: &godeplugin.ViewOptions{Facets: map[string][]string{"issuetype": {"子任务", "Bug"}, "status": {"Review"}}}}
+	got, _, _, err := sidebarJQL(req, defaultJiraJQL, "cf[47]", time.Now())
+	if err != nil || !strings.Contains(got, `(issuetype in subTaskIssueTypes() OR issuetype in ("Bug"))`) || !strings.Contains(got, `status in ("Review")`) {
+		t.Fatalf("legacy filters: %s, %v", got, err)
+	}
+}
+
 func TestJiraQueryDatesEscapingAndOrdering(t *testing.T) {
 	now := time.Date(2027, 1, 3, 23, 58, 0, 0, time.FixedZone("SGT", 8*3600)) // Sunday
 	for _, tc := range []struct {

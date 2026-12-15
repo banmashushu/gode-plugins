@@ -25,7 +25,7 @@ func (p *AtlassianPlugin) ListMCPTools(context.Context) ([]godeplugin.MCPToolDef
 			Name:        "jira_transition_issue",
 			Description: "Transition a Jira Cloud issue to a new workflow status (by transition ID or target status name).",
 			Risk:        "write",
-			InputSchema: json.RawMessage(`{"type":"object","required":["key","status"],"properties":{"key":{"type":"string"},"status":{"type":"string","description":"Transition ID or target status name"}}}`),
+			InputSchema: json.RawMessage(`{"type":"object","required":["key","status"],"properties":{"key":{"type":"string"},"status":{"type":"string","description":"Transition ID or target status name"},"fields":{"type":"object","additionalProperties":{"type":"string"},"description":"Required transition field IDs to explicit choices, using the shown labels. Use Parent / Child for cascading choices."}}}`),
 		},
 		{
 			Name:        "jira_add_comment",
@@ -89,28 +89,45 @@ func (p *AtlassianPlugin) CallMCPTool(ctx context.Context, params godeplugin.MCP
 
 	case "jira_transition_issue":
 		var in struct {
-			Key    string `json:"key"`
-			Status string `json:"status"`
+			Key    string            `json:"key"`
+			Status string            `json:"status"`
+			Fields map[string]string `json:"fields"`
 		}
 		if err := json.Unmarshal(params.Arguments, &in); err != nil || strings.TrimSpace(in.Key) == "" || strings.TrimSpace(in.Status) == "" {
 			return mcpErr("key and status are required"), nil
+		}
+		in.Key = strings.ToUpper(strings.TrimSpace(in.Key))
+		if !jiraKeyExactRe.MatchString(in.Key) {
+			return mcpErr("无效的 Jira 工单号"), nil
 		}
 		trs, err := cl.GetJiraTransitions(ctx, in.Key)
 		if err != nil {
 			return mcpErr(err.Error()), nil
 		}
 		target := strings.TrimSpace(in.Status)
-		matchedID := ""
+		var matched JiraTransition
 		for _, tr := range trs {
 			if tr.ID == target || strings.EqualFold(tr.Name, target) || strings.EqualFold(tr.To.Name, target) {
-				matchedID = tr.ID
+				matched = tr
 				break
 			}
 		}
-		if matchedID == "" {
+		if matched.ID == "" {
 			return mcpErr(fmt.Sprintf("未找到匹配的状态转换 %q", target)), nil
 		}
-		if err := cl.TransitionJiraIssue(ctx, in.Key, matchedID); err != nil {
+		inputs, err := cl.transitionInputs(ctx, in.Key, matched)
+		if err != nil {
+			return mcpErr(err.Error()), nil
+		}
+		fields, err := transitionValues(inputs, in.Fields)
+		if err != nil {
+			var choices []string
+			for _, f := range inputs {
+				choices = append(choices, fmt.Sprintf("%s (%s) %s", f.Label, f.Key, strings.Join(f.Options, "、")))
+			}
+			return mcpErr(err.Error() + "。请确认后提供 fields。 " + strings.Join(choices, "；")), nil
+		}
+		if err := cl.transitionJiraIssue(ctx, in.Key, matched.ID, fields); err != nil {
 			return mcpErr(err.Error()), nil
 		}
 		p.persistHostState(godeplugin.HostPersistStateParams{RefreshTabs: []string{"jira", "workload"}})

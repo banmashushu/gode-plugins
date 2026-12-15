@@ -18,7 +18,7 @@ https://raw.githubusercontent.com/banmashushu/gode-plugins/main/index.json
 
 | Plugin ID | Name | Latest | Docs & Registry Shard |
 | :--- | :--- | :--- | :--- |
-| `gode.atlassian` | Atlassian Cloud (Confluence & Jira) | [`v0.2.0`](https://github.com/banmashushu/gode-plugins/releases/tag/atlassian-v0.2.0) | [README](plugins/gode.atlassian/README.md) · [registry/gode.atlassian.json](registry/gode.atlassian.json) |
+| `gode.atlassian` | Atlassian Cloud (Confluence & Jira) | [`v0.3.1`](https://github.com/banmashushu/gode-plugins/releases/tag/atlassian-v0.3.1) | [README](plugins/gode.atlassian/README.md) · [registry/gode.atlassian.json](registry/gode.atlassian.json) |
 
 ---
 

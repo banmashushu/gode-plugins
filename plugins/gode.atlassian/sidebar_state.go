@@ -1,6 +1,8 @@
 package main
 
 import (
+	"cmp"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -39,6 +41,43 @@ func (s *sidebarState) learn(field, id, label string) {
 	}
 }
 
+// Older saved views used translated names, which Jira may return for display
+// but not accept in JQL. Resolve known labels only within this site's cache.
+// Preserve manually entered values, multi-select and the original saved view.
+func (s *sidebarState) jiraOptions(o *godeplugin.ViewOptions) *godeplugin.ViewOptions {
+	if o == nil || len(o.Facets) == 0 {
+		return o
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := *o
+	out.Facets = maps.Clone(o.Facets)
+	for _, field := range []string{"issuetype", "status", "priority"} {
+		if len(o.Facets[field]) == 0 {
+			continue
+		}
+		var ids []string
+		for _, v := range o.Facets[field] {
+			options := s.choices[field]
+			if slices.ContainsFunc(options, func(opt godeplugin.ViewFilter) bool { return opt.ID == v }) {
+				ids = append(ids, v)
+				continue
+			}
+			before := len(ids)
+			for _, opt := range options {
+				if opt.Label == v {
+					ids = append(ids, opt.ID)
+				}
+			}
+			if len(ids) == before {
+				ids = append(ids, v)
+			}
+		}
+		out.Facets[field] = ids
+	}
+	return &out
+}
+
 func (s *sidebarState) jiraControls(issues []JiraIssue) *godeplugin.ViewControls {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -46,10 +85,10 @@ func (s *sidebarState) jiraControls(issues []JiraIssue) *godeplugin.ViewControls
 	s.learn("assignee", "$empty", "未分配")
 	for _, t := range issues {
 		f := t.Fields
-		s.learn("status", f.Status.Name, f.Status.Name)
-		s.learn("issuetype", f.IssueType.Name, f.IssueType.Name)
+		s.learn("status", cmp.Or(f.Status.ID, f.Status.Name), f.Status.Name)
+		s.learn("issuetype", cmp.Or(f.IssueType.ID, f.IssueType.Name), f.IssueType.Name)
 		if f.Priority != nil {
-			s.learn("priority", f.Priority.Name, f.Priority.Name)
+			s.learn("priority", cmp.Or(f.Priority.ID, f.Priority.Name), f.Priority.Name)
 		}
 		if project, _, ok := strings.Cut(t.Key, "-"); ok {
 			s.learn("project", project, project)

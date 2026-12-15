@@ -225,7 +225,7 @@ func (p *AtlassianPlugin) Initialize(_ context.Context, params godeplugin.InitPa
 	}
 	return godeplugin.InitResult{
 		Name:            "Atlassian Cloud (Confluence & Jira)",
-		Version:         "0.3.0",
+		Version:         "0.3.1",
 		ProtocolVersion: godeplugin.ProtocolVersion,
 		StatusText:      status,
 		Connected:       connected,

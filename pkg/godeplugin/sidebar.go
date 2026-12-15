@@ -73,4 +73,7 @@ type DocumentDetails struct {
 	Spent       string        `json:"spent,omitempty"`
 	Remaining   string        `json:"remaining,omitempty"`
 	Progress    float32       `json:"progress,omitempty"`
+	// ProgressActionID optionally binds the progress area to a declared
+	// DocumentView.Actions entry. Older hosts can use the toolbar action.
+	ProgressActionID string `json:"progressActionId,omitempty"`
 }

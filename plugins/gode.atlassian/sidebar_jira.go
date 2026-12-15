@@ -130,6 +130,9 @@ func jiraClause(field string, values []string, now time.Time) (string, error) {
 				return "", err
 			}
 			alternatives = append(alternatives, "("+part+")")
+		case field == "issuetype" && (v == "子任务" || v == "子任務"):
+			// A saved view can be applied before the first unfiltered page.
+			alternatives = append(alternatives, "issuetype in subTaskIssueTypes()")
 		case field == "assignee" && v == "$me":
 			alternatives = append(alternatives, assignedToMe)
 		case field == "assignee" && v == "$empty":
@@ -309,6 +312,7 @@ func (p *AtlassianPlugin) jiraSidebar(ctx context.Context, cl *CloudClient, defa
 		req.FilterID = "my_open"
 	}
 	res := godeplugin.ViewQueryResult{ActiveTab: "jira", ActiveFilt: req.FilterID, Tabs: tabs, Filters: jiraViews, SearchPlaceholder: "搜索工单号、标题或 JQL", CacheSeconds: 60}
+	req.Options = cl.sidebar.jiraOptions(req.Options)
 	jql, hint, smart, err := sidebarJQL(req, defaultJQL, "cf["+start+"]", now)
 	var page struct {
 		Issues        []JiraIssue
