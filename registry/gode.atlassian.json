@@ -12,8 +12,51 @@
   ],
   "summary": "在 Gode 按视图筛选和排序 Jira 工单，收藏、检索 Confluence 文档，管理个人排期、工时和改动历史。",
   "homepage": "https://github.com/banmashushu/gode-plugins",
-  "latest": "0.3.0",
+  "latest": "0.3.1",
   "versions": [
+    {
+      "version": "0.3.1",
+      "minGodeVersion": ">=0.6.13",
+      "protocolVersion": 1,
+      "permissions": [
+        "network:https://*.atlassian.net",
+        "network:https://auth.atlassian.com",
+        "network:https://api.atlassian.com",
+        "network:https://*.workers.dev",
+        "secrets:read-write",
+        "workspace:read",
+        "ai:invoke",
+        "workflow:run",
+        "mcp:register"
+      ],
+      "artifacts": {
+        "darwin-arm64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.3.1/gode-plugin-atlassian_0.3.1_darwin-arm64.tar.gz",
+          "sha256": "b30ca261029fd6f475fff59c65b6bb2733036360726e72579c03d5166166a875",
+          "size": 2909483
+        },
+        "darwin-amd64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.3.1/gode-plugin-atlassian_0.3.1_darwin-amd64.tar.gz",
+          "sha256": "85ceac4d122a6ccc7939808e86056c30a661b22202cab3773c877bf08a93316e",
+          "size": 3113480
+        },
+        "linux-amd64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.3.1/gode-plugin-atlassian_0.3.1_linux-amd64.tar.gz",
+          "sha256": "6b8ecbd2170977955816cfcd91863236ee6a3337d6c620b24980e673b350c6a4",
+          "size": 3060802
+        },
+        "linux-arm64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.3.1/gode-plugin-atlassian_0.3.1_linux-arm64.tar.gz",
+          "sha256": "0f895d730366fd7cbabdfe82fc822377d652b2b5d9a9da390954623e1fc9e14c",
+          "size": 2798072
+        },
+        "windows-amd64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.3.1/gode-plugin-atlassian_0.3.1_windows-amd64.zip",
+          "sha256": "2962d88e6fda248d38c5e26e34b3a6db64460aece3b2768cb0a50ff441fec202",
+          "size": 3111913
+        }
+      }
+    },
     {
       "version": "0.3.0",
       "minGodeVersion": ">=0.6.13",
