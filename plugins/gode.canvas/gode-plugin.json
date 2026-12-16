@@ -7,7 +7,7 @@
   "category": "productivity",
   "tags": ["diagram", "drawing", "画布", "流程图"],
   "homepage": "https://github.com/banmashushu/gode-plugins",
-  "engines": {"protocol": 1},
+  "engines": {"gode": ">=0.7.16", "protocol": 1},
   "runtime": {
     "kind": "stdio-rpc",
     "entry": {

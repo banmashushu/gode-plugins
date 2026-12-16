@@ -1,6 +1,8 @@
 # Diagram Canvas · 离线流程画布
 
-将 [sample.drawing](sample.drawing) 复制到工作区，右键选「打开方式 → 矢量画布」。也可以新建一个空白 `.drawing` 文件。需要支持 `surface/1` 和 `editor/1` 的 Gode。首次试用请使用插件平台阶段 E 候选构建。
+需要 [Gode v0.7.16](https://github.com/banmashushu/gode/releases/tag/v0.7.16) 或更高版本。进入「设置 → 插件市场 → 发现市场」，点击「刷新市场」并搜索 `Diagram Canvas`。核对插件 ID `gode.canvas` 与下方权限后安装。
+
+将 [sample.drawing](sample.drawing) 复制到工作区，右键选「打开方式 → 矢量画布」。也可以新建一个空白 `.drawing` 文件。macOS 可使用离线 WebView，其他平台可使用原生节点编辑器。
 
 - 拖动节点调整位置，单击节点修改名称和类型。选择一个节点，点「连线」，再选目标节点。删除节点时同时移除其连接。
 - 拖动空白区域平移，用右下角的按钮缩放或适应全图。用 Gode 工具栏撤销、重做、保存。一个拖动手势产生一次修改。分栏共享画布，各自保留视口。
@@ -27,7 +29,7 @@ python3 -B scripts/test_plugin_ui.py
 
 在 Gode「设置 → 插件市场 → 插件源与本地加载」中填写当前平台的归档绝对路径和对应 SHA-256，核对来源和授权后安装。示例文件在源码目录中。
 
-## 第六阶段开发窗口
+## 开发窗口
 
 从仓库根目录执行 `python3 -B scripts/build-dev.py plugins/gode.canvas --output dist/development/canvas`。用 `gode plugin validate dist/development/canvas` 核对清单和权限，使用 `gode plugin test dist/development/canvas` 运行[示例回放](gode-plugin.test.json)，另加 `--native` 验证无 WebView 时的原生路径。用 `gode plugin dev dist/development/canvas --watch` 打开独立开发窗口。
 
