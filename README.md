@@ -17,8 +17,10 @@ https://raw.githubusercontent.com/banmashushu/gode-plugins/main/index.json
 | 插件 | 支持的功能 | 获取方式 |
 | --- | --- | --- |
 | [Atlassian Cloud](plugins/gode.atlassian/README.md) | Jira 工单、Confluence 文档、工时与排期 | 已上架 · [v0.3.2](https://github.com/banmashushu/gode-plugins/releases/tag/atlassian-v0.3.2) · [注册分片](registry/gode.atlassian.json) |
-| [Spreadsheet](plugins/gode.spreadsheet/README.md) | CSV、TSV 和多工作表 XLSX 的原生网格编辑 | 本地构建，尚未上架 |
-| [Diagram Canvas](plugins/gode.canvas/README.md) | `.drawing` 离线画布、原生备选界面和项目面板 | 本地构建，尚未上架 |
+| [Spreadsheet](plugins/gode.spreadsheet/README.md) | CSV、TSV 和多工作表 XLSX 的原生网格编辑 | 已上架 · [v0.2.0](https://github.com/banmashushu/gode-plugins/releases/tag/spreadsheet-v0.2.0) · [注册分片](registry/gode.spreadsheet.json) |
+| [Diagram Canvas](plugins/gode.canvas/README.md) | `.drawing` 离线画布、原生备选界面和项目面板 | 已上架 · [v0.1.0](https://github.com/banmashushu/gode-plugins/releases/tag/canvas-v0.1.0) · [注册分片](registry/gode.canvas.json) |
+
+Spreadsheet 和 Diagram Canvas 需要 [Gode v0.7.16](https://github.com/banmashushu/gode/releases/tag/v0.7.16) 或更高版本。在「设置 → 插件市场 → 发现市场」点击「刷新市场」，搜索插件名并安装。右键文件选择「打开方式」即可使用。
 
 安装时 Gode 校验归档 SHA-256，并在需要授权时列出权限。插件是以当前用户身份运行的本机程序，**没有操作系统级沙箱**。请只运行你信任的构建。
 
