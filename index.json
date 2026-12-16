@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-16T06:54:11Z",
+  "generatedAt": "2026-12-16T06:57:45Z",
   "plugins": [
     {
       "id": "gode.atlassian",
@@ -235,6 +235,116 @@
         }
       ],
       "readmeUrl": "https://raw.githubusercontent.com/banmashushu/gode-plugins/main/plugins/gode.atlassian/README.md"
+    },
+    {
+      "id": "gode.canvas",
+      "name": "Diagram Canvas",
+      "publisher": "banmashushu",
+      "category": "productivity",
+      "tags": [
+        "diagram",
+        "drawing",
+        "画布",
+        "流程图"
+      ],
+      "summary": "用离线画布编辑流程图，可在原生界面调整节点。附项目文件面板、事件记录和操作说明。",
+      "homepage": "https://github.com/banmashushu/gode-plugins",
+      "latest": "0.1.0",
+      "versions": [
+        {
+          "version": "0.1.0",
+          "protocolVersion": 1,
+          "permissions": [
+            "document:read",
+            "document:write",
+            "ui:webview",
+            "workspace:read",
+            "storage:read-write"
+          ],
+          "artifacts": {
+            "darwin-arm64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/canvas-v0.1.0/gode-plugin-canvas_0.1.0_darwin-arm64.tar.gz",
+              "sha256": "d7c9f3f58c8208e6b73976563eb8489e56d1bcec26690fc1fc5d77d310d237b7",
+              "size": 1204394
+            },
+            "darwin-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/canvas-v0.1.0/gode-plugin-canvas_0.1.0_darwin-amd64.tar.gz",
+              "sha256": "fe25ca06befc63967706ed6a5552341e7a27592da02291596377f6ca345c0206",
+              "size": 1276522
+            },
+            "linux-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/canvas-v0.1.0/gode-plugin-canvas_0.1.0_linux-amd64.tar.gz",
+              "sha256": "4467fe128d546ea0741dc796950f740701fcb269d7ac35f1e72f5d95104dce7e",
+              "size": 1250914
+            },
+            "linux-arm64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/canvas-v0.1.0/gode-plugin-canvas_0.1.0_linux-arm64.tar.gz",
+              "sha256": "e4583c9a2b0afcbccc60910a0028a7bcd733982bbf43a26548bbf5163a9981bf",
+              "size": 1151655
+            },
+            "windows-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/canvas-v0.1.0/gode-plugin-canvas_0.1.0_windows-amd64.zip",
+              "sha256": "f90830667e1f30e8470c6215ca1d9841281b6d5413925228632a926415b11f35",
+              "size": 1300094
+            }
+          },
+          "capabilityProfile": {
+            "providers": [
+              {
+                "point": "editor",
+                "id": "canvas",
+                "alternatives": [
+                  [
+                    "editor/1",
+                    "surface/1",
+                    "ui.webview/1"
+                  ],
+                  [
+                    "editor/1",
+                    "surface/1",
+                    "ui.native/1"
+                  ]
+                ]
+              },
+              {
+                "point": "panel",
+                "id": "library",
+                "alternatives": [
+                  [
+                    "panel/1",
+                    "surface/1",
+                    "ui.native/1"
+                  ]
+                ]
+              },
+              {
+                "point": "panel",
+                "id": "activity",
+                "alternatives": [
+                  [
+                    "panel/1",
+                    "surface/1",
+                    "ui.native/1"
+                  ]
+                ]
+              },
+              {
+                "point": "panel",
+                "id": "guide",
+                "alternatives": [
+                  [
+                    "panel/1",
+                    "surface/1",
+                    "ui.native/1"
+                  ]
+                ]
+              }
+            ]
+          },
+          "minGodeVersion": ">=0.7.16"
+        }
+      ],
+      "readmeUrl": "https://raw.githubusercontent.com/banmashushu/gode-plugins/main/plugins/gode.canvas/README.md"
     },
     {
       "id": "gode.spreadsheet",
