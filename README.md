@@ -1,139 +1,105 @@
-# Gode Official Plugin Marketplace (`banmashushu/gode-plugins`)
+# Gode 官方插件市场与开发指南 / Gode Plugin Marketplace
 
-[Gode IDE](https://github.com/banmashushu/gode) 官方插件市场索引与官方插件源码仓库（Official plugin registry & monorepo for Gode IDE）。
+这里维护 [Gode IDE](https://github.com/banmashushu/gode) 的市场索引、官方插件源码和 Go SDK。插件通过标准输入输出与 Gode 通信。现有扩展点能满足需求时，你可以独立开发、测试和发布插件，无需修改 Gode 主程序。
 
-## 官方市场源地址 / Registry Index URL
+**第一次写插件？** [准备开发环境](#准备开发环境) → [运行现有示例](#运行现有示例) → [从零写一个便笺预览器](pkg/godeplugin/QUICKSTART.md) → [提交到市场](CONTRIBUTING.md)
 
-Gode 客户端默认内置并自动拉取以下静态索引：
+[市场与官方插件](#市场与官方插件) · [选择扩展点](#选择扩展点) · [SDK 接口与限制](pkg/godeplugin/README.md) · [调试与排错](#调试与排错)
+
+## 市场与官方插件
+
+Gode 默认从以下地址读取[市场索引](index.json)。
 
 ```text
 https://raw.githubusercontent.com/banmashushu/gode-plugins/main/index.json
 ```
 
-所有插件安装包在下载与升级时均经过 **SHA-256 摘要校验** 与 **显式权限确认弹窗** 保护。
+| 插件 | 支持的功能 | 获取方式 |
+| --- | --- | --- |
+| [Atlassian Cloud](plugins/gode.atlassian/README.md) | Jira 工单、Confluence 文档、工时与排期 | 已上架 · [v0.3.2](https://github.com/banmashushu/gode-plugins/releases/tag/atlassian-v0.3.2) · [注册分片](registry/gode.atlassian.json) |
+| [Spreadsheet](plugins/gode.spreadsheet/README.md) | CSV、TSV 和多工作表 XLSX 的原生网格编辑 | 本地构建，尚未上架 |
+| [Diagram Canvas](plugins/gode.canvas/README.md) | `.drawing` 离线画布、原生备选界面和项目面板 | 本地构建，尚未上架 |
 
----
+安装时 Gode 校验归档 SHA-256，并在需要授权时列出权限。插件是以当前用户身份运行的本机程序，**没有操作系统级沙箱**。请只运行你信任的构建。
 
-## 已上架插件 / Published Plugins
+## 选择扩展点
 
-| Plugin ID | Name | Latest | Docs & Registry Shard |
-| :--- | :--- | :--- | :--- |
-| `gode.atlassian` | Atlassian Cloud (Confluence & Jira) | [`v0.3.2`](https://github.com/banmashushu/gode-plugins/releases/tag/atlassian-v0.3.2) | [README](plugins/gode.atlassian/README.md) · [registry/gode.atlassian.json](registry/gode.atlassian.json) |
+Plugin Platform v2 沿用 **Protocol v1**。清单 `gode-plugin.json` 仍写 `"engines": { "protocol": 1 }`。清单声明插件提供的入口，Gode 与 SDK 在初始化时协商可用能力。传统插件可以保留原来的处理方式。
 
-## 本地试用 / Local Preview
+| 你想做什么 | 清单与 Go 接口 | 可运行的参考实现 |
+| --- | --- | --- |
+| 侧栏、命令、虚拟文档 | `contributes.sidebarViews`、`contributes.commands`，实现 `Handler` 并调用 `ServeStdio` | [Atlassian 清单](plugins/gode.atlassian/gode-plugin.json) · [进程入口](plugins/gode.atlassian/main.go) · [命令实现](plugins/gode.atlassian/actions.go) |
+| 给文件后缀添加原生预览或编辑器 | `contributes.editors` 对应 `RegisterEditor` | [独立项目完整示例](pkg/godeplugin/QUICKSTART.md) |
+| 编辑大型表格 | 原生渲染器声明 `ui.grid/1`，使用 `RegisterGridEditor` 和 `DataProvider.Query` | [Spreadsheet 清单](plugins/gode.spreadsheet/gode-plugin.json) · [注册代码](plugins/gode.spreadsheet/main.go) · [分页查询](plugins/gode.spreadsheet/sheet.go) |
+| 开发离线 WebView 或工具面板 | `RegisterSurface` 注册渲染方式，`RegisterPanel` 注册 `contributes.panels` 中的面板 | [Canvas 清单](plugins/gode.canvas/gode-plugin.json) · [注册代码](plugins/gode.canvas/main.go) |
+| 添加菜单、快捷键、事件通知 | 声明 `menus`、`keybindings`、`subscriptions`，在 `Initialize` 中协商能力 | [命令和能力协商](plugins/gode.canvas/main.go) · [事件接口](pkg/godeplugin/events.go) |
+| 浏览工作区或保存偏好 | 从 `Session.Event` 返回请求，在 `EffectResult` 中处理结果 | [工作区服务](pkg/godeplugin/surface_extensions.go) · [SDK 示例](pkg/godeplugin/README.md#面板页面与工作区服务) |
 
-[Spreadsheet](plugins/gode.spreadsheet/README.md) 是独立的 CSV、TSV 和 XLSX 编辑器，支持原生分页、矩形粘贴、撤销、筛选及保真保存。当前分支可在本地构建五个平台的安装包，尚未上架。需要 Gode Plugin Platform v2 阶段 C 宿主。插件作者可参考 [Go SDK](pkg/godeplugin/README.md)。
+**接入时先对齐三个位置的编辑器 ID。** 以 Spreadsheet 的 CSV 编辑器为例，清单中 `contributes.editors[].id`、Go 代码中 `RegisterGridEditor` 的第一个参数、[回放文件](plugins/gode.spreadsheet/gode-plugin.test.json)中的 `providerId` 都是 `delimited`。插件本身的 ID 是 `gode.spreadsheet`。
 
-[Diagram Canvas](plugins/gode.canvas/README.md) 是阶段 E 的独立画布插件，演示离线页面、原生节点编辑器、文件菜单、工具面板、只读文件选择和工作区事件。仅提供本地试用包。
+## 准备开发环境
 
----
+使用 Go 1.24 或更高版本开发插件，准备 Python 3 和支持 `gode plugin` 子命令的 Gode。以下示例使用 macOS 或 Linux 的 shell，在 `gode-plugins` 根目录执行。
 
-## 本地开发与验证
+如果已经安装了支持这些命令的 Gode，把 `GODE` 设为可执行文件的绝对路径。例如 macOS 上可执行 `export GODE=/Applications/Gode.app/Contents/MacOS/Gode`。运行 `"$GODE" plugin --help` 应能看到 `validate`、`test`、`dev`。
 
-在本仓库根目录运行。将 `GODE` 指向支持阶段 F 的宿主可执行文件。只对白名单内自己构建并审阅过的程序确认运行。
+若安装版缺少这些命令，将包含 `internal/cli/plugin.go` 的 [Gode 源码](https://github.com/banmashushu/gode) 放在同级目录 `../gode`，使用其 `go.mod` 指定的 Go 工具链构建开发版。下方命令把可执行文件放在本仓库的 `dist/`，已安装的应用不受影响。
+
+```sh
+mkdir -p dist
+export GODE="$PWD/dist/gode-dev"
+(cd ../gode && CGO_ENABLED=0 python3 -B scripts/go-macos.py build -o "$GODE" .)
+"$GODE" plugin --help
+```
+
+## 运行现有示例
+
+先运行 Spreadsheet，无需市场上架或全局安装。`build-dev.py` 将当前平台的可执行文件、清单和回放样例放到单独的开发包目录。
 
 ```sh
 python3 -B scripts/build-dev.py plugins/gode.spreadsheet --output dist/development/spreadsheet
 "$GODE" plugin validate dist/development/spreadsheet
 "$GODE" plugin test dist/development/spreadsheet
+```
+
+- `validate` 只检查成品目录。应显示 `Compatibility supported`，并列出 `editors/delimited` 和 `editors/workbook` 两个原生编辑器。
+- `test` 会启动插件。核对 ID、构建摘要和权限后输入 `yes`。成功时会看到两条 `delimited` 和一条 `workbook` 结果，覆盖 CSV、TSV、XLSX。`timeout`、`write-failure` 等是故障回放检查项，命令退出码为 0 表示通过。
+- 要在桌面试用，运行下方命令。检查开发面板中的权限后点击「信任并加载」，右键 `sample.xlsx` 选择「打开方式 → 工作簿」。默认工作区使用样例副本，当前窗口中的开发版不会替换已安装的市场包。
+
+```sh
 "$GODE" plugin dev dist/development/spreadsheet --watch
 ```
 
-修改源码后再次执行第一行。构建脚本只替换由本工具创建且标识匹配的输出目录，检测到额外文件时会停止。监听只读取构建产物。编辑测试文件时请使用开发窗口提供的样例副本，避免在构建输出目录中修改文件。需要调试时，构建和 `plugin dev` 分别加 `--debug`，再按面板中的 PID 附加调试器。退出开发窗口不会改变同 ID 市场包的安装记录。
+## 调试与排错
 
-[插件协议和样例](pkg/godeplugin/README.md) 说明了本地回放格式、输入保护及能力协商。若本地已有配套的 Gode 工作树，可执行 `python3 -B "$HOST_TREE/scripts/check-plugin-pair.py" "$PWD" --archives`。此操作会编译并运行两棵工作树的示例，须先信任两端源码。[兼容工作流](.github/workflows/plugin-platform.yml) 在合并请求中独立验证本仓库，跨仓作业只在主分支推送或手动选择可信引用时运行。
+| 现象 | 检查方法 |
+| --- | --- |
+| 找不到插件程序或平台入口 | 把 `validate`、`test`、`dev` 指向构建后的目录。核对 `runtime.entry` 是否包含当前平台或 `any`。 |
+| 找不到编辑器或提示缺少能力 | 核对三个 ID、文件后缀、权限和 `validate` 列出的缺失能力。原生网格需要 `ui.grid/1`。 |
+| 报告没有回放样例 | 在源码根目录提供 `gode-plugin.test.json` 和它引用的文件，然后重新构建。 |
+| 改完代码界面没更新 | `--watch` 只监听构建产物。在另一终端重复 `build-dev.py` 命令，输出到同一目录。新增权限需重新确认。若输出目录出现额外文件，构建脚本会停止覆盖。 |
+| 需要断点调试 | 构建和 `plugin dev` 都加 `--debug`，按开发面板里的 PID 附加调试器。日志写到标准错误，标准输出由协议使用。 |
 
-## 仓库目录规范 / Repository Layout
+验证 Canvas 时可强制使用原生备选界面。当前离线 WebView 在通过验证且获得授权的 macOS 环境中可用，其他平台请提供原生备选。
 
-```text
-banmashushu/gode-plugins/
-├── index.json                       # 自动聚合产物（禁止 PR 手改！合入 main 后由 CI 自动生成）
-├── registry/
-│   ├── gode.atlassian.json          # 每个插件独占一份注册分片，消灭多人 PR 合并冲突
-│   └── <owner>.<slug>.json          # 社区外链插件只需新增/更新自己的分片文件
-├── plugins/
-│   ├── gode.atlassian/              # Atlassian Cloud
-│   ├── gode.spreadsheet/            # 分隔文本与工作簿编辑器
-│   └── gode.canvas/                 # 离线画布与项目工具面板
-├── pkg/godeplugin/                  # Protocol v1 与可选的编辑器、面板和工作区能力
-├── workers/atlassian-oauth-proxy/   # Atlassian Cloud 无状态 OAuth 2.0 Cloudflare Worker 代理
-├── scripts/
-│   ├── build-index.py               # 将 registry/*.json 聚合为 index.json
-│   ├── validate-pr.py               # PR 安全、SHA-256、解压安全与权限一致性校验脚本
-│   └── package-plugin.sh            # 5 平台交叉编译与打包脚本
-└── .github/workflows/
-    ├── pr-check.yml                 # PR 自动校验（只读 token，安全支持 Fork PR）
-    ├── sync-index.yml               # 合入 main 后自动聚合更新 index.json
-    └── release-plugin.yml           # 托管插件零 Secret 自动构建与发布 Release
+```sh
+python3 -B scripts/build-dev.py plugins/gode.canvas --output dist/development/canvas
+"$GODE" plugin validate dist/development/canvas --native
+"$GODE" plugin test dist/development/canvas --native
 ```
 
----
+若要对照两端实现，可查看配套 Gode 源码中的 `docs/plugin-extension-protocol.md` 和 `docs/plugin-extension/manifest.schema.json`。信任两边的源码后，可在 `gode-plugins` 根目录用 `python3 -B ../gode/scripts/check-plugin-pair.py "$PWD" --archives` 检查 SDK 一致性、示例回放与安装包。
 
-## 社区开发者如何提交新插件 / Submitting a Plugin via PR
+## 开发完成后如何上架
 
-详细说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。支持两种方式，均采用 **`registry/<owner>.<slug>.json` 分片注册**，零合并冲突：
+- **自己的仓库托管**。发布各平台的 HTTPS 归档，向本仓库提交 `registry/<owner>.<slug>.json`。更新已有插件时保留历史版本及维护者信息。
+- **本仓库托管源码**。在 `plugins/<owner>.<slug>/` 提交清单、README、源码和测试。合入源码后由维护者发布安装包。
 
-### 方式 A：外部仓库托管插件（推荐社区插件 / External Repo）
-1. 在你自己的仓库开发插件（可直接 `go get github.com/banmashushu/gode-plugins/pkg/godeplugin`），构建平台压缩包并发布到自己的 GitHub Release（HTTPS）。
-2. Fork 本仓库，**仅新增或更新 `registry/<your-github-username>.<slug>.json`**（不要修改根 `index.json`）：
-   ```json
-   {
-     "id": "alice.linear",
-     "name": "Linear Issues",
-     "publisher": "alice",
-     "owners": ["alice"],
-     "category": "collaboration",
-     "tags": ["linear", "issues", "workflow"],
-     "summary": "在 Gode 内浏览 Linear 工单并一键交给 AI 执行。",
-     "homepage": "https://github.com/alice/gode-plugin-linear",
-     "readmeUrl": "https://raw.githubusercontent.com/alice/gode-plugin-linear/main/README.md",
-     "latest": "0.1.0",
-     "versions": [
-       {
-         "version": "0.1.0",
-         "minGodeVersion": ">=0.6.13",
-         "protocolVersion": 1,
-         "permissions": [
-           "network:https://api.linear.app",
-           "secrets:read-write"
-         ],
-         "artifacts": {
-           "darwin-arm64": {
-             "url": "https://github.com/alice/gode-plugin-linear/releases/download/v0.1.0/gode-plugin-linear_0.1.0_darwin-arm64.tar.gz",
-             "sha256": "<64-hex-sha256>",
-             "size": 2500000
-           }
-         }
-       }
-     ]
-   }
-   ```
-3. 本地可先运行 `python3 scripts/build-index.py --out /tmp/index.json` 检查 JSON 格式，然后向 `main` 提 PR。
+社区插件采用 `<GitHub 用户名>.<插件名>`，`gode.*` 留给官方插件。**不要在 PR 中手改根目录 `index.json`**。详见[打包、校验与 PR 步骤](CONTRIBUTING.md)。
 
-### 方式 B：源码托管在本仓库（Hosted Source Plugin）
-Fork 本仓库，在 `plugins/<your-github-username>.<slug>/` 下提交 `gode-plugin.json`、`README.md` 与 Go 源码/单元测试，向 `main` 提 PR。
+## 维护者与仓库索引
 
-### PR 自动校验规则（`PR Plugin Check`）
-每个 PR 会由 CI 自动执行以下安全与质量检查，并在 GitHub Step Summary 输出权限审查表：
-- **禁止手改 `index.json`**：合并到 `main` 后由 `Sync Marketplace Index` 自动重新生成。
-- **命名空间与所有权保护**：`gode.*` 保留给官方；社区插件必须为 `<owner>.<slug>`，且更新已有插件时 PR 作者必须在原 `owners` 列表中。
-- **实网下载 & 供应链强校验**：真实下载 PR 中新增/变更的每个平台 HTTPS 归档包（≤ 50 MiB，解压 ≤ 256 MiB），拦截路径穿越与符号链接，校验真实 SHA-256、入口二进制存在性，以及包内 `gode-plugin.json` 的 `id`/`version`/`permissions` 与 `registry/<id>.json` **100% 一致**。
-- **源码插件全量试编**：对变更的 `plugins/<id>/` 自动执行 `gofmt`、`go vet`、`go test -race` 及 5 平台 `CGO_ENABLED=0` 交叉编译。
-
----
-
-## 维护者零 Secret 自动发版 / Maintainer Auto-Release
-
-无需任何 PAT 或外部 Secret，`.github/workflows/release-plugin.yml` 使用内置 `GITHUB_TOKEN`（`contents: write`）：
-
-1. 更新 `plugins/gode.<slug>/gode-plugin.json` 中的 `"version"` 并提交到 `main`。
-2. 推送 `<slug>-v<X.Y.Z>` 格式 Tag（或在 **Actions → Release Plugin** 手动点击 **Run workflow**）：
-   ```bash
-   git tag -a atlassian-v0.1.1 -m "Release gode.atlassian v0.1.1"
-   git push origin main --tags
-   ```
-3. CI 自动跑测、编译 5 平台归档、创建/更新正式 GitHub Release，并同步更新 `registry/<id>.json` 与 `index.json`。
-
-## 无状态 OAuth 2.0 代理（Atlassian Cloud）
-
-零配置浏览器一键登录对应的免费 Cloudflare Worker 部署说明见 [workers/atlassian-oauth-proxy/README.md](workers/atlassian-oauth-proxy/README.md)。
+- [PR 检查](.github/workflows/pr-check.yml) 校验插件归属、下载摘要、清单和权限，并对托管源码跑格式、静态检查、竞态测试和五平台编译。[兼容性检查](.github/workflows/plugin-platform.yml) 覆盖协议与界面测试。
+- [Release Plugin](.github/workflows/release-plugin.yml) 从已合入的托管源码构建五平台归档、创建 GitHub Release 并更新注册分片。维护者可按清单版本推送 `<slug>-v<版本>` 标签，官方 ID 去掉 `gode.` 前缀，社区 ID 保留完整命名空间。也可以手动选择插件目录。工作流使用内置 `GITHUB_TOKEN`。
+- [Sync Marketplace Index](.github/workflows/sync-index.yml) 使用 [build-index.py](scripts/build-index.py) 将 [registry/](registry/) 下的分片聚合为市场索引。
+- [Atlassian OAuth 代理](workers/atlassian-oauth-proxy/README.md) 仅用于对应插件的浏览器授权流程。

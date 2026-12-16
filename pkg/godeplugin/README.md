@@ -2,6 +2,10 @@
 
 这个 Go 1.24 包只使用标准库。`Handler`、`BaseHandler` 和 `ServeStdio` 继续使用 Protocol v1。扩展文件编辑器需要双方在初始化时协商能力，旧版宿主和旧插件可以保持原来的侧栏、命令及虚拟文档入口。
 
+首次接入可先按[独立项目教程](QUICKSTART.md)写一个只读的 `.note` 预览器。需要选择扩展点或构建开发宿主时，参考[开发指南](../../README.md#选择扩展点)。
+
+插件代码导入 `github.com/banmashushu/gode-plugins/pkg/godeplugin`。在本仓库的 `plugins/` 下开发时直接使用根模块。在独立项目中，联调用本地 `replace`，发布时固定已公开且包含所需接口的 SDK 版本或提交。
+
 ## 注册文件编辑器
 
 双方协商 `surface.providers/1` 后，SDK 会在初始化结果的 `surfaceProviders` 中列出实际注册的本地 ID，以及各自的 `panel`、`native`、`grid` 和 `webview` 标志。按清单原样注册 ID 即可，无需手写这张表。Gode 会在热加载时逐个核对当前平台可用的入口，即使尚未打开文件也能发现拼写错误。旧 SDK 未协商此能力时，宿主在 `surface/open` 检查实际入口。
@@ -21,9 +25,9 @@ if err := server.Serve(context.Background(), os.Stdin); err != nil {
 1. 在 [Provider.Open](surface_server.go) 里读取 `Snapshot`。它实现了 `io.ReaderAt`，支持随机读取，直到会话关闭才失效。SDK 先比对快照大小与 SHA-256。初始文档版本为 0，每个视图版本从 1 开始。只读打开时不声明修改事件。
 2. [Session.View](surface_server.go) 返回使用稳定 ID 的原生树。`column`、`row`、`text`、`input`、`button`、`toggle`、`select`、`tabs` 和 `grid` 可组合。单树最多 2,000 个节点、32 层、编码后 1 MiB。表格数据放在查询结果中。
 3. 网格会话实现 [DataProvider.Query](grid.go)。按从 0 开始的视图位置返回经过边界裁剪的完整矩形，回显会话、视图、控件和两个版本。行和列必须各自有唯一稳定 ID，空集合编码为 `[]`。每格有 `columnId`、`kind` 和字符串 `value`，可选 `display`、`readOnly`、`tone`、`tip`。同一视图至多两次并发读取，读取可能被取消，需要及时检查 `ctx.Err()`。SDK 不会同时修改正在查询的模型。
-4. [Session.Event](surface.go) 在当前文档和视图版本上处理操作。`grid.edit` 按稳定行列 ID 校验整批编辑，任一位置有误则保持原模型，一次粘贴只入一次历史。`grid.sort`、`grid.filter` 只改变当前视图，映射变化后递增 `ViewVersion` 并返回 `refresh: "view"`。普通数据改动可以返回 `refresh: "data"`。增删行列与重命名事件见 [GridStructure](grid.go)。撤销与重做也递增 `Revision`，回到历史位置时重用其 `StateID`。
+4. [Session.Event](surface_server.go) 在当前文档和视图版本上处理操作。`grid.edit` 按稳定行列 ID 校验整批编辑，任一位置有误则保持原模型，一次粘贴只入一次历史。`grid.sort`、`grid.filter` 只改变当前视图，映射变化后递增 `ViewVersion` 并返回 `refresh: "view"`。普通数据改动可以返回 `refresh: "data"`。增删行列与重命名事件见 [GridStructure](grid.go)。撤销与重做也递增 `Revision`，回到历史位置时重用其 `StateID`。
 5. 每个修改原子成功或失败。返回错误时不能留下部分修改。已应用的操作即使收到取消也应返回成功。SDK 负责操作去重与状态查询。可选 `ViewDetacher.Detach` 清理分栏的投影，`Session.Close` 清理整个模型。
-6. 可写会话实现 `FileWriter.Serialize`，按指定文档版本输出完整文件。SDK 冻结输出，宿主校验、检测冲突并写入文件。不要将调用 `Serialize` 当成保存成功，它也用于恢复副本与另存。不得向标准输出写日志。
+6. 可写会话实现 [`FileWriter.Serialize`](surface_server.go)，按指定文档版本输出完整文件。SDK 冻结输出，宿主校验、检测冲突并写入文件。不要将调用 `Serialize` 当成保存成功，它也用于恢复副本与另存。不得向标准输出写日志。
 
 宿主只发送选中的文件快照及文件名。`document:read` 和 `document:write` 决定文件访问模式。扩展作为当前用户的本机进程运行，未提供操作系统级沙箱。不要依赖宿主 shell 中的凭据或任意环境变量。
 
@@ -83,7 +87,7 @@ document.querySelector("button").onclick = () => {
 
 ## 开发工具与热加载
 
-阶段 F 宿主可用 `gode plugin validate <dir>` 查看当前平台的渲染选择和缺失能力。`<dir>` 应包含清单、当前平台的可执行文件和声明的页面资源。`gode plugin test <dir>` 只在用户确认后启动插件，回放包内样例。`--native` 可单独验证无 WebView 时的回退。`--json` 提供机器可读报告，`--approve SHA256` 只接受校验过的开发构建摘要。
+[准备好开发环境](../../README.md#准备开发环境)后，可用 `gode plugin validate <dir>` 查看当前平台的渲染选择和缺失能力。`<dir>` 应包含清单、当前平台的可执行文件和声明的页面资源。`gode plugin test <dir>` 只在用户确认后启动插件，回放包内样例。`--native` 可单独验证无 WebView 时的回退。`--json` 提供机器可读报告，`--approve SHA256` 只接受校验过的开发构建摘要。
 
 在 `gode-plugin.test.json` 中给出 `cases` 数组。单个样例可写为以下形式。
 
