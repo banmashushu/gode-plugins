@@ -20,7 +20,28 @@ https://raw.githubusercontent.com/banmashushu/gode-plugins/main/index.json
 | :--- | :--- | :--- | :--- |
 | `gode.atlassian` | Atlassian Cloud (Confluence & Jira) | [`v0.3.2`](https://github.com/banmashushu/gode-plugins/releases/tag/atlassian-v0.3.2) | [README](plugins/gode.atlassian/README.md) · [registry/gode.atlassian.json](registry/gode.atlassian.json) |
 
+## 本地试用 / Local Preview
+
+[Spreadsheet](plugins/gode.spreadsheet/README.md) 是独立的 CSV、TSV 和 XLSX 编辑器，支持原生分页、矩形粘贴、撤销、筛选及保真保存。当前分支可在本地构建五个平台的安装包，尚未上架。需要 Gode Plugin Platform v2 阶段 C 宿主。插件作者可参考 [Go SDK](pkg/godeplugin/README.md)。
+
+[Diagram Canvas](plugins/gode.canvas/README.md) 是阶段 E 的独立画布插件，演示离线页面、原生节点编辑器、文件菜单、工具面板、只读文件选择和工作区事件。仅提供本地试用包。
+
 ---
+
+## 本地开发与验证
+
+在本仓库根目录运行。将 `GODE` 指向支持阶段 F 的宿主可执行文件。只对白名单内自己构建并审阅过的程序确认运行。
+
+```sh
+python3 -B scripts/build-dev.py plugins/gode.spreadsheet --output dist/development/spreadsheet
+"$GODE" plugin validate dist/development/spreadsheet
+"$GODE" plugin test dist/development/spreadsheet
+"$GODE" plugin dev dist/development/spreadsheet --watch
+```
+
+修改源码后再次执行第一行。构建脚本只替换由本工具创建且标识匹配的输出目录，检测到额外文件时会停止。监听只读取构建产物。编辑测试文件时请使用开发窗口提供的样例副本，避免在构建输出目录中修改文件。需要调试时，构建和 `plugin dev` 分别加 `--debug`，再按面板中的 PID 附加调试器。退出开发窗口不会改变同 ID 市场包的安装记录。
+
+[插件协议和样例](pkg/godeplugin/README.md) 说明了本地回放格式、输入保护及能力协商。若本地已有配套的 Gode 工作树，可执行 `python3 -B "$HOST_TREE/scripts/check-plugin-pair.py" "$PWD" --archives`。此操作会编译并运行两棵工作树的示例，须先信任两端源码。[兼容工作流](.github/workflows/plugin-platform.yml) 在合并请求中独立验证本仓库，跨仓作业只在主分支推送或手动选择可信引用时运行。
 
 ## 仓库目录规范 / Repository Layout
 
@@ -31,8 +52,10 @@ banmashushu/gode-plugins/
 │   ├── gode.atlassian.json          # 每个插件独占一份注册分片，消灭多人 PR 合并冲突
 │   └── <owner>.<slug>.json          # 社区外链插件只需新增/更新自己的分片文件
 ├── plugins/
-│   └── gode.atlassian/              # 官方 / 托管源码插件（含 gode-plugin.json、README.md 与单测）
-├── pkg/godeplugin/                  # 零外部依赖的 Go 插件协议 SDK (Protocol v1)
+│   ├── gode.atlassian/              # Atlassian Cloud
+│   ├── gode.spreadsheet/            # 分隔文本与工作簿编辑器
+│   └── gode.canvas/                 # 离线画布与项目工具面板
+├── pkg/godeplugin/                  # Protocol v1 与可选的编辑器、面板和工作区能力
 ├── workers/atlassian-oauth-proxy/   # Atlassian Cloud 无状态 OAuth 2.0 Cloudflare Worker 代理
 ├── scripts/
 │   ├── build-index.py               # 将 registry/*.json 聚合为 index.json

@@ -52,23 +52,23 @@ for target in "${TARGETS[@]}"; do
     ARCHIVE_EXT="zip"
   fi
 
-  ENTRY_REL="$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m.get("runtime",{}).get("entry",{}).get(sys.argv[2],""))' "$MANIFEST" "$PLAT")"
-  if [[ -z "$ENTRY_REL" ]]; then
-    EXT=""
-    [[ "$GOOS" == "windows" ]] && EXT=".exe"
-    ENTRY_REL="bin/${ARCHIVE_PREFIX}-${PLAT}${EXT}"
-  fi
+  ENTRY_REL="$(PYTHONPATH="$(dirname "$0")" python3 -B -c '
+import json, sys, plugin_ui
+with open(sys.argv[1], encoding="utf-8") as manifest:
+    print(plugin_ui.build_entry(json.load(manifest), sys.argv[2]))
+' "$MANIFEST" "$PLAT")"
 
   STAGE="$(mktemp -d)"
   mkdir -p "${STAGE}/$(dirname "$ENTRY_REL")"
   cp "$MANIFEST" "${STAGE}/gode-plugin.json"
+  python3 -B "$(dirname "$0")/plugin_ui.py" "$PLUGIN_SRC" "$STAGE"
   if [[ -f "${PLUGIN_SRC}/README.md" ]]; then
     cp "${PLUGIN_SRC}/README.md" "${STAGE}/README.md"
   fi
 
   echo "Building ${ID} v${VERSION} for ${PLAT} -> ${ENTRY_REL}..."
   CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
-    go build -trimpath -ldflags="-s -w" -o "${STAGE}/${ENTRY_REL}" "./${PLUGIN_SRC}"
+    go build -buildvcs=false -trimpath -ldflags="-s -w" -o "${STAGE}/${ENTRY_REL}" "./${PLUGIN_SRC}"
 
   ARCHIVE_NAME="${ARCHIVE_PREFIX}_${VERSION}_${PLAT}.${ARCHIVE_EXT}"
   ARCHIVE_PATH="${OUT_DIR}/${ARCHIVE_NAME}"
@@ -98,8 +98,9 @@ PY
 )"
 done
 
-python3 - "$MANIFEST" "$ARTIFACTS_JSON" "${OUT_DIR}/index.json" "$README_URL" "${CHANGELOG:-}" "${MERGE_INDEX:-}" <<'PY'
+PYTHONPATH="$(dirname "$0")" python3 -B - "$MANIFEST" "$ARTIFACTS_JSON" "${OUT_DIR}/index.json" "$README_URL" "${CHANGELOG:-}" "${MERGE_INDEX:-}" <<'PY'
 import datetime, json, os, sys
+import plugin_ui
 
 mf_path, arts_json, out_index, readme_url, changelog, merge_path = sys.argv[1:7]
 mf = json.load(open(mf_path, encoding="utf-8"))
@@ -114,11 +115,20 @@ def semver_key(v):
 
 ver_entry = {
     "version": mf["version"],
-    "minGodeVersion": mf.get("engines", {}).get("gode", ">=0.6.13"),
     "protocolVersion": mf.get("engines", {}).get("protocol", 1),
     "permissions": mf.get("permissions", []),
     "artifacts": arts,
 }
+profile = plugin_ui.capability_profile(mf)
+if profile:
+    ver_entry["capabilityProfile"] = profile
+# Keep the original minimum for legacy plugins. Experimental editors may
+# predate the first public host release that implements their capabilities.
+minimum = mf.get("engines", {}).get("gode")
+if minimum:
+    ver_entry["minGodeVersion"] = minimum
+elif not profile:
+    ver_entry["minGodeVersion"] = ">=0.6.13"
 if changelog.strip():
     ver_entry["changelog"] = changelog.strip()
 

@@ -1,0 +1,63 @@
+{
+  "id": "gode.canvas",
+  "name": "Diagram Canvas",
+  "version": "0.1.0",
+  "publisher": "banmashushu",
+  "description": "用离线画布编辑流程图，可在原生界面调整节点。附项目文件面板、事件记录和操作说明。",
+  "category": "productivity",
+  "tags": ["diagram", "drawing", "画布", "流程图"],
+  "homepage": "https://github.com/banmashushu/gode-plugins",
+  "engines": {"protocol": 1},
+  "runtime": {
+    "kind": "stdio-rpc",
+    "entry": {
+      "darwin-arm64": "bin/gode-plugin-canvas-darwin-arm64",
+      "darwin-amd64": "bin/gode-plugin-canvas-darwin-amd64",
+      "linux-amd64": "bin/gode-plugin-canvas-linux-amd64",
+      "linux-arm64": "bin/gode-plugin-canvas-linux-arm64",
+      "windows-amd64": "bin/gode-plugin-canvas-windows-amd64.exe"
+    }
+  },
+  "permissions": ["document:read", "document:write", "ui:webview", "workspace:read", "storage:read-write"],
+  "contributes": {
+    "editors": [{
+      "id": "canvas", "title": "矢量画布", "extensions": [".drawing"],
+      "source": "bytes", "access": "edit",
+      "renderers": [
+        {"kind": "webview", "entry": "ui/index.html", "resources": ["ui/canvas.css", "ui/canvas.js"]},
+        {"kind": "native"}
+      ]
+    }],
+    "panels": [
+      {"id": "library", "title": "项目画布", "location": "sidebar", "renderers": [{"kind": "native"}]},
+      {"id": "activity", "title": "画布事件", "location": "bottom", "renderers": [{"kind": "native"}]},
+      {"id": "guide", "title": "画布指南", "location": "tab", "renderers": [{"kind": "native"}]}
+    ],
+    "commands": [
+      {"id": "canvas.open", "title": "在画布中打开"},
+      {"id": "canvas.library", "title": "项目画布"},
+      {"id": "canvas.activity", "title": "查看画布事件"},
+      {"id": "canvas.guide", "title": "画布指南"}
+    ],
+    "menus": [
+      {"location": "files.context", "target": "canvas", "command": "canvas.open"},
+      {"location": "editor.title", "target": "canvas", "command": "canvas.library"},
+      {"location": "editor.title", "target": "canvas", "command": "canvas.activity"},
+      {"location": "editor.context", "target": "canvas", "command": "canvas.guide"},
+      {"location": "panel.title", "target": "library", "command": "canvas.guide"},
+      {"location": "panel.title", "target": "activity", "command": "canvas.library"},
+      {"location": "panel.title", "target": "guide", "command": "canvas.library"}
+    ],
+    "keybindings": [
+      {"target": "canvas", "command": "canvas.guide", "key": "Alt+Shift+K"},
+      {"target": "library", "command": "canvas.activity", "key": "Alt+Shift+L"}
+    ],
+    "subscriptions": [
+      {"topic": "document.saved", "scope": "session"},
+      {"topic": "document.externalChange", "scope": "session"},
+      {"topic": "theme.changed", "scope": "window"},
+      {"topic": "locale.changed", "scope": "window"},
+      {"topic": "workspace.filesChanged", "scope": "workspace"}
+    ]
+  }
+}

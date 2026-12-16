@@ -23,6 +23,10 @@ import tarfile
 import urllib.parse
 import urllib.request
 import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import plugin_ui
 
 PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}[a-z0-9]$")
 SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
@@ -161,6 +165,9 @@ def inspect_archive_and_read_manifest(data, archive_url, platform):
         if norm_entry not in files:
             raise ValueError(f"{platform} archive missing declared binary {norm_entry!r}")
 
+    for asset in plugin_ui.resources(mf):
+        if asset not in files:
+            raise ValueError(f"{platform} archive missing UI resource {asset}")
     return mf
 
 
@@ -288,6 +295,8 @@ def validate_registry_shard(path, base_ref, pr_author, repo_owner, verify_downlo
                         f"declared={want_size}, actual={len(data)}"
                     )
                 mf = inspect_archive_and_read_manifest(data, url, plat)
+                if "capabilityProfile" in v and v["capabilityProfile"] != plugin_ui.capability_profile(mf):
+                    raise ValueError(f"{expected_id} v{ver_str} {plat}: capability profile mismatch")
                 if mf.get("id") != expected_id:
                     raise ValueError(f"{expected_id} v{ver_str} {plat}: archive manifest id={mf.get('id')!r} != {expected_id!r}")
                 if mf.get("version") != ver_str:
@@ -317,6 +326,7 @@ def validate_source_plugin_dir(plugin_dir, pr_author, repo_owner, summary_lines)
     if not os.path.exists(os.path.join(plugin_dir, "README.md")):
         raise ValueError(f"{plugin_dir}: missing README.md")
     mf = json.load(open(mf_path, encoding="utf-8"))
+    plugin_ui.stage(Path(plugin_dir))
     if mf.get("id") != folder:
         raise ValueError(f"{mf_path}: manifest id {mf.get('id')!r} must match directory {folder!r}")
     if not SEMVER_RE.match((mf.get("version") or "").strip()):

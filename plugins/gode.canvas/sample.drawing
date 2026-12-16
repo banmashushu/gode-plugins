@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "title": "订单履约流程",
+  "nodes": [
+    {"id":"start", "label":"接收订单", "kind":"start", "x":58, "y":192},
+    {"id":"check", "label":"库存充足？", "kind":"decision", "x":278, "y":192},
+    {"id":"stock", "label":"等待补货", "kind":"note", "x":278, "y":384},
+    {"id":"pack", "label":"分拣打包", "kind":"step", "x":510, "y":192},
+    {"id":"ship", "label":"物流配送", "kind":"step", "x":730, "y":192},
+    {"id":"done", "label":"确认收货", "kind":"end", "x":730, "y":384}
+  ],
+  "edges": [
+    {"from":"start","to":"check"},
+    {"from":"check","to":"pack","label":"是"},
+    {"from":"check","to":"stock","label":"否"},
+    {"from":"stock","to":"pack","label":"入库"},
+    {"from":"pack","to":"ship"},
+    {"from":"ship","to":"done"}
+  ]
+}

@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
+	"strings"
 	"sync"
+	"time"
 )
 
 // Handler is implemented by out-of-process Go plugins built with pkg/godeplugin.
@@ -59,6 +62,7 @@ type Server struct {
 	handler Handler
 	wmu     sync.Mutex
 	w       io.Writer
+	editors editorRegistry
 }
 
 // ServerAware may be implemented by a Handler that needs to push host
@@ -113,16 +117,46 @@ func (s *Server) PersistState(params HostPersistStateParams) error {
 
 // Serve runs the JSON-RPC read/dispatch loop on r. Requests are handled
 // concurrently (except shutdown) so slow network calls do not block other views.
+// With registered editors, canceling ctx closes a closable input to interrupt
+// a blocked read and release all outstanding snapshots and models.
 func (s *Server) Serve(ctx context.Context, r io.Reader) error {
+	s.editors.mu.Lock()
+	s.editors.started = true
+	hasEditors := len(s.editors.providers) != 0
+	s.editors.mu.Unlock()
+	if closer, ok := r.(io.Closer); ok && hasEditors {
+		stopClose := context.AfterFunc(ctx, func() { _ = closer.Close() })
+		defer stopClose()
+	}
 	reqCtx, cancelReqs := context.WithCancel(ctx)
-	defer cancelReqs()
 
 	br := bufio.NewReaderSize(r, 64*1024)
 	var wg sync.WaitGroup
-	defer func() {
+	var notices chan RPCMessage
+	if handler, ok := s.handler.(EventHandler); ok && hasEditors {
+		notices = make(chan RPCMessage, MaxEventQueue)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var receiver eventReceiver
+			for {
+				select {
+				case <-reqCtx.Done():
+					return
+				case msg := <-notices:
+					receiver.dispatch(reqCtx, s, handler, msg)
+				}
+			}
+		}()
+	}
+	stop := sync.OnceFunc(func() {
 		cancelReqs()
 		wg.Wait()
-	}()
+		s.editors.shutdown(ctx)
+	})
+	defer stop()
+	var requests sync.Mutex
+	active := make(map[string]context.CancelFunc)
 
 	for {
 		if ctx.Err() != nil {
@@ -141,8 +175,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) error {
 			continue
 		}
 		if req.Method == MethodShutdown {
-			cancelReqs()
-			wg.Wait()
+			stop()
 			err := s.handler.Shutdown(ctx)
 			if len(req.ID) > 0 {
 				if err != nil {
@@ -154,14 +187,86 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) error {
 			return nil
 		}
 
+		if req.Method == MethodCancelRequest {
+			var p struct {
+				ID json.RawMessage `json:"id"`
+			}
+			if len(req.ID) == 0 && json.Unmarshal(req.Params, &p) == nil {
+				requests.Lock()
+				cancel := active[string(p.ID)]
+				requests.Unlock()
+				if cancel != nil {
+					cancel()
+				}
+			}
+			continue
+		}
+
+		if req.Method == MethodSubscriptions || req.Method == MethodWorkspaceEvent {
+			if len(req.ID) == 0 && notices != nil && len(req.Params) <= MaxEffectBytes && s.hasEvents() {
+				// Never let a slow optional callback block the reader or save
+				// replies. A sequence gap on the next delivery requests resync.
+				select {
+				case notices <- req:
+				default:
+					if req.Method == MethodSubscriptions {
+						// A new subscription snapshot supersedes all queued hints.
+						for len(notices) > 0 {
+							select {
+							case <-notices:
+							default:
+							}
+						}
+						notices <- req
+					}
+				}
+			}
+			continue
+		}
+		surface := strings.HasPrefix(req.Method, "surface/")
+		if surface && (len(req.ID) == 0 || string(req.ID) == "null") {
+			// A notification must never be able to mutate a session.
+			continue
+		}
+		id := string(req.ID)
+		callCtx, cancel := context.WithCancel(reqCtx)
+		if id != "" {
+			requests.Lock()
+			// Reserve capacity for status, cleanup and save confirmation.
+			limit := 64
+			switch req.Method {
+			case MethodSurfaceStatus, MethodSurfaceFinishSave, MethodSurfaceClose:
+				limit += 8
+			}
+			duplicate, busy := active[id] != nil, surface && len(active) >= limit
+			if !duplicate && !busy {
+				active[id] = cancel
+			}
+			requests.Unlock()
+			if duplicate || busy {
+				cancel()
+				if busy && !duplicate {
+					code := CodeLimit
+					if req.Method == MethodSurfaceQuery {
+						code = CodeBusy
+					}
+					_ = s.writeResponse(req.ID, nil, &RPCError{Code: code, Message: "Too many outstanding editor requests"})
+				}
+				continue
+			}
+		}
 		wg.Add(1)
 		go func(m RPCMessage) {
 			defer wg.Done()
-			res, rpcErr := s.dispatch(reqCtx, m.Method, m.Params)
+			defer cancel()
+			res, rpcErr := s.dispatch(callCtx, m.Method, m.Params)
 			if len(m.ID) == 0 {
 				return
 			}
 			_ = s.writeResponse(m.ID, res, rpcErr)
+			requests.Lock()
+			delete(active, id)
+			requests.Unlock()
 		}(req)
 	}
 }
@@ -193,6 +298,12 @@ func (s *Server) dispatch(ctx context.Context, method string, params json.RawMes
 			return nil, err
 		}
 		res, err := s.handler.Initialize(ctx, p)
+		if err == nil {
+			if _, ok := s.handler.(EventHandler); ok && slices.Contains(p.HostCapabilities, CapabilityEvents) {
+				res.Capabilities = append(slices.Clone(res.Capabilities), CapabilityEvents)
+			}
+			s.editors.initialize(p, &res)
+		}
 		return wrapResult(res, err)
 	case MethodConfigChanged:
 		var p ConfigChangedParams
@@ -242,6 +353,19 @@ func (s *Server) dispatch(ctx context.Context, method string, params json.RawMes
 		}
 		res, err := s.handler.CallMCPTool(ctx, p)
 		return wrapResult(res, err)
+	case MethodSurfaceOpen, MethodSurfaceLoad, MethodSurfaceView, MethodSurfaceQuery, MethodSurfaceEvent,
+		MethodSurfaceStatus, MethodSurfacePrepareSave, MethodSurfaceReadOutput,
+		MethodSurfaceFinishSave, MethodSurfaceDetach, MethodSurfaceClose, MethodSurfaceEffectResult:
+		timeout := 30 * time.Second
+		switch method {
+		case MethodSurfaceView, MethodSurfaceQuery, MethodSurfaceStatus:
+			timeout = 3 * time.Second
+		case MethodSurfaceEvent, MethodSurfaceEffectResult:
+			timeout = 5 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return wrapResult(s.editors.dispatch(ctx, method, params))
 	default:
 		return nil, &RPCError{Code: CodeMethodNotFound, Message: fmt.Sprintf("unknown method %q", method)}
 	}
@@ -259,6 +383,13 @@ func unmarshalParams(raw json.RawMessage, dst any) *RPCError {
 
 func wrapResult(res any, err error) (any, *RPCError) {
 	if err != nil {
+		var rpcErr *RPCError
+		if errors.As(err, &rpcErr) {
+			return nil, rpcErr
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, &RPCError{Code: CodeCanceled, Message: err.Error()}
+		}
 		return nil, &RPCError{Code: CodeInternalError, Message: err.Error()}
 	}
 	return res, nil

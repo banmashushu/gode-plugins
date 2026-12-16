@@ -1,0 +1,93 @@
+name: Plugin platform compatibility
+
+on:
+  pull_request:
+    paths:
+      - "pkg/godeplugin/**"
+      - "internal/plugins/**"
+      - "internal/pluginweb/**"
+      - "internal/ui/plugin_*.go"
+      - "internal/cli/plugin*.go"
+      - "plugins/**"
+      - "examples/plugins/**"
+      - "scripts/**"
+      - ".github/workflows/plugin-platform.yml"
+  push:
+    branches: [main]
+    paths:
+      - "pkg/godeplugin/**"
+      - "internal/plugins/**"
+      - "internal/pluginweb/**"
+      - "internal/ui/plugin_*.go"
+      - "internal/cli/plugin*.go"
+      - "plugins/**"
+      - "examples/plugins/**"
+      - "scripts/**"
+      - ".github/workflows/plugin-platform.yml"
+  workflow_dispatch:
+    inputs:
+      host_ref:
+        description: "Trusted gode branch, commit or tag"
+        type: string
+        default: main
+      plugins_ref:
+        description: "Trusted gode-plugins branch, commit or tag"
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    name: SDK contract on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Replay shared wire transcript and compatibility fixtures
+        run: go test -count=1 -run "Test(PluginCompatibilityMatrix|ContractTranscript|SDKEditorOptIn|SubscriptionNegotiation|ProviderInventory)" ./pkg/godeplugin/...
+      - name: Test WebView draft and viewport delivery order
+        if: hashFiles('scripts/test_plugin_bridge.mjs') != ''
+        run: node --test scripts/test_plugin_bridge.mjs
+      - name: Check capability generation and local UI resource rules
+        if: hashFiles('scripts/test_capabilities.py') != ''
+        run: |
+          python -B scripts/test_capabilities.py
+          python -B scripts/test_plugin_ui.py
+          node --test scripts/test_canvas_view.mjs
+
+  pair:
+    name: Build host and independent plugins
+    if: github.event_name != 'pull_request'
+    needs: contract
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: banmashushu/gode
+          ref: ${{ inputs.host_ref || (github.event.repository.name == 'gode' && github.sha) || 'main' }}
+          path: host
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: banmashushu/gode-plugins
+          ref: ${{ inputs.plugins_ref || (github.event.repository.name == 'gode-plugins' && github.sha) || 'main' }}
+          path: plugins
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: host/go.mod
+          cache-dependency-path: host/go.sum
+      - name: Compare, compile, replay, inject faults and install local archives
+        run: python3 -B host/scripts/check-plugin-pair.py plugins --archives

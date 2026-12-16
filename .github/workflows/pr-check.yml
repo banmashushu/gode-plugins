@@ -47,9 +47,10 @@ jobs:
       - name: Format, vet, race-test & 5-platform cross-build changed source plugins
         run: |
           set -euo pipefail
+          go vet ./pkg/...
+          go test -race -count=1 ./pkg/...
           if [[ ! -s /tmp/changed-plugins.txt ]]; then
-            echo "No hosted source plugin directories changed; verifying existing Go packages..."
-            go test -race -count=1 ./pkg/...
+            echo "SDK checked. No hosted source plugin directories changed."
             exit 0
           fi
           while IFS= read -r pdir; do

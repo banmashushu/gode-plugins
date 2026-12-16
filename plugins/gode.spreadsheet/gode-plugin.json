@@ -1,0 +1,42 @@
+{
+  "id": "gode.spreadsheet",
+  "name": "Spreadsheet",
+  "version": "0.2.0",
+  "publisher": "banmashushu",
+  "description": "使用 Gode 原生网格编辑 CSV、TSV 和多工作表 XLSX。支持单元格、公式、矩形粘贴和撤销。",
+  "category": "editor",
+  "tags": ["csv", "tsv", "xlsx", "grid"],
+  "homepage": "https://github.com/banmashushu/gode-plugins",
+  "engines": { "protocol": 1 },
+  "runtime": {
+    "kind": "stdio-rpc",
+    "entry": {
+      "darwin-arm64": "bin/gode-plugin-spreadsheet-darwin-arm64",
+      "darwin-amd64": "bin/gode-plugin-spreadsheet-darwin-amd64",
+      "linux-amd64": "bin/gode-plugin-spreadsheet-linux-amd64",
+      "linux-arm64": "bin/gode-plugin-spreadsheet-linux-arm64",
+      "windows-amd64": "bin/gode-plugin-spreadsheet-windows-amd64.exe"
+    }
+  },
+  "permissions": ["document:read", "document:write"],
+  "contributes": {
+    "editors": [
+      {
+        "id": "delimited",
+        "title": "分隔文本表格",
+        "extensions": [".csv", ".tsv"],
+        "source": "text",
+        "access": "edit",
+        "renderers": [{ "kind": "native", "requires": ["ui.grid/1"] }]
+      },
+      {
+        "id": "workbook",
+        "title": "工作簿",
+        "extensions": [".xlsx"],
+        "source": "bytes",
+        "access": "edit",
+        "renderers": [{ "kind": "native", "requires": ["ui.grid/1"] }]
+      }
+    ]
+  }
+}

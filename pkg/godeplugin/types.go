@@ -58,12 +58,17 @@ type RuntimeSpec struct {
 
 // ContributesSpec declares all UI, command, settings, and capability hooks provided by a plugin.
 type ContributesSpec struct {
-	SidebarViews    []SidebarViewContribution `json:"sidebarViews,omitempty"`
-	Commands        []CommandContribution     `json:"commands,omitempty"`
-	StatusBar       []StatusBarContribution   `json:"statusBar,omitempty"`
-	SettingsSchema  []SettingField            `json:"settingsSchema,omitempty"`
-	SettingsActions []ActionButton            `json:"settingsActions,omitempty"` // rendered in Settings -> Plugins config panel
-	URLHosts        []string                  `json:"urlHosts,omitempty"`        // optional hint for intercepting links
+	SidebarViews    []SidebarViewContribution  `json:"sidebarViews,omitempty"`
+	Commands        []CommandContribution      `json:"commands,omitempty"`
+	StatusBar       []StatusBarContribution    `json:"statusBar,omitempty"`
+	SettingsSchema  []SettingField             `json:"settingsSchema,omitempty"`
+	SettingsActions []ActionButton             `json:"settingsActions,omitempty"` // rendered in Settings -> Plugins config panel
+	URLHosts        []string                   `json:"urlHosts,omitempty"`        // optional hint for intercepting links
+	Editors         []EditorContribution       `json:"editors,omitempty"`
+	Panels          []PanelContribution        `json:"panels,omitempty"`
+	Menus           []MenuContribution         `json:"menus,omitempty"`
+	Keybindings     []KeybindingContribution   `json:"keybindings,omitempty"`
+	Subscriptions   []SubscriptionContribution `json:"subscriptions,omitempty"`
 }
 
 // SidebarViewContribution registers a plugin sidebar tab in Gode's left sidebar island.
@@ -102,21 +107,26 @@ type SettingField struct {
 
 // InitParams is sent by Gode in plugin/initialize.
 type InitParams struct {
-	ProtocolVersion int               `json:"protocolVersion"`
-	GodeVersion     string            `json:"godeVersion"`
-	Locale          string            `json:"locale"`
-	WorkspaceRoots  []string          `json:"workspaceRoots,omitempty"`
-	Config          map[string]string `json:"config,omitempty"`
-	Secrets         map[string]string `json:"secrets,omitempty"` // resolved in-memory by host, never persisted by plugin
+	ProtocolVersion  int               `json:"protocolVersion"`
+	HostCapabilities []string          `json:"hostCapabilities,omitempty"`
+	GodeVersion      string            `json:"godeVersion"`
+	Locale           string            `json:"locale"`
+	WorkspaceRoots   []string          `json:"workspaceRoots,omitempty"`
+	Config           map[string]string `json:"config,omitempty"`
+	Secrets          map[string]string `json:"secrets,omitempty"` // resolved in-memory by host, never persisted by plugin
 }
 
 // InitResult is returned by plugin/initialize.
 type InitResult struct {
-	Name            string `json:"name"`
-	Version         string `json:"version"`
-	ProtocolVersion int    `json:"protocolVersion"`
-	StatusText      string `json:"statusText,omitempty"`
-	Connected       bool   `json:"connected,omitempty"`
+	// Optional inventory when surface.providers/1 was negotiated. IDs are
+	// local to this plugin. Grants still come exclusively from the host.
+	SurfaceProviders map[string]SurfaceOptions `json:"surfaceProviders,omitempty"`
+	Name             string                    `json:"name"`
+	Version          string                    `json:"version"`
+	ProtocolVersion  int                       `json:"protocolVersion"`
+	Capabilities     []string                  `json:"capabilities,omitempty"`
+	StatusText       string                    `json:"statusText,omitempty"`
+	Connected        bool                      `json:"connected,omitempty"`
 }
 
 // ConfigChangedParams pushes updated config + resolved secrets without restarting the plugin.
@@ -312,6 +322,7 @@ type AssetResolveResult struct {
 
 // ActionExecuteParams invokes a plugin command, document button, or context menu action.
 type ActionExecuteParams struct {
+	Context *ActionContext `json:"context,omitempty"`
 	// A capable host can open the UI first, then repeat this read-only
 	// context request with DeferContext false if ContextPending is set.
 	DeferContext bool              `json:"deferContext,omitempty"`
@@ -324,6 +335,7 @@ type ActionExecuteParams struct {
 
 // ActionExecuteResult tells Gode how to react to a completed plugin action.
 type ActionExecuteResult struct {
+	OpenSurface *SurfaceTarget `json:"openSurface,omitempty"`
 	// Update a local toggle without refreshing the open document.
 	QuickAction                *ActionButton       `json:"quickAction,omitempty"`
 	RefreshTabs                []string            `json:"refreshTabs,omitempty"`

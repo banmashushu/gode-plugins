@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>矢量画布</title>
+<link rel="stylesheet" href="canvas.css">
+<script src="/_gode/bridge.js" defer></script>
+<script src="canvas.js" defer></script>
+</head>
+<body>
+<svg class="defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="add" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="link" viewBox="0 0 24 24"><path d="M8 6h5a4 4 0 0 1 4 4v5M14 12l3 3 3-3"/><circle cx="5" cy="6" r="3"/><rect x="14" y="16" width="6" height="6" rx="2"/></symbol>
+  <symbol id="remove" viewBox="0 0 24 24"><path d="M3 6h18M10 10v7m4-7v7M5 6l1 14h12l1-14M9 6V3h6v3"/></symbol>
+  <symbol id="fit" viewBox="0 0 24 24"><path d="M3 9V4h5m8 0h5v5m0 6v5h-5m-8 0H3v-5"/><rect x="8" y="9" width="8" height="6" rx="1"/></symbol>
+  <symbol id="minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+  <symbol id="close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></symbol>
+  <symbol id="start" viewBox="0 0 24 24"><path d="M7 4L20 12 7 20Z"/></symbol>
+  <symbol id="decision" viewBox="0 0 24 24"><path d="M2 12 12 2l10 10-10 10zM10 10a2 2 0 1 1 3 1.7L12 13m0 2.5v.2"/></symbol>
+  <symbol id="note" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="step" viewBox="0 0 24 24"><path d="M12 3 3 8l9 5 9-5-9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/></symbol>
+  <symbol id="end" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+  <symbol id="edit" viewBox="0 0 24 24"><path d="m4 16 12-12 4 4L8 20H4Zm9-9 4 4"/></symbol>
+</svg>
+<header>
+  <div class="name"><input id="title" maxlength="80" aria-label="画布名称" value="正在加载…" disabled><svg class="icon"><use href="#edit"/></svg></div>
+  <span id="count"></span>
+  <div class="actions">
+    <button id="connect" aria-pressed="false" title="选择两个节点建立连线"><svg class="icon"><use href="#link"/></svg>连线</button>
+    <button id="delete" title="删除所选节点或连线" aria-label="删除" disabled><svg class="icon"><use href="#remove"/></svg></button>
+    <button id="create" class="primary"><svg class="icon"><use href="#add"/></svg>添加节点</button>
+  </div>
+  <span id="readonly" hidden>只读</span>
+</header>
+<main id="board">
+  <svg id="drawing" xmlns="http://www.w3.org/2000/svg" role="group" aria-label="流程画布" tabindex="0">
+    <defs>
+      <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" class="dot"/></pattern>
+      <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto" markerUnits="strokeWidth"><path d="M0 0 6 3 0 6Z" class="arrow"/></marker>
+    </defs>
+    <rect width="100%" height="100%" fill="url(#grid)"/>
+    <g id="world"><g id="edges"></g><g id="nodes"></g></g>
+  </svg>
+  <section id="inspector" aria-label="所选节点" hidden>
+    <select id="kind" aria-label="节点类型">
+      <option value="start">开始</option><option value="step">步骤</option>
+      <option value="decision">判断</option><option value="note">等待</option><option value="end">完成</option>
+    </select>
+    <input id="label" maxlength="80" aria-label="节点名称" autocomplete="off">
+    <button id="dismiss" aria-label="关闭节点编辑"><svg class="icon"><use href="#close"/></svg></button>
+  </section>
+  <div id="empty" hidden>点击「添加节点」开始绘制</div>
+  <span id="hint" role="status" aria-live="polite">正在连接画布…</span>
+  <div class="zoom">
+    <button id="zoomOut" title="缩小" aria-label="缩小"><svg class="icon"><use href="#minus"/></svg></button>
+    <button id="zoomLevel" title="恢复 100%">100%</button>
+    <button id="zoomIn" title="放大" aria-label="放大"><svg class="icon"><use href="#add"/></svg></button>
+    <i></i>
+    <button id="fitAll" title="适应窗口" aria-label="适应窗口"><svg class="icon"><use href="#fit"/></svg></button>
+  </div>
+</main>
+</body>
+</html>

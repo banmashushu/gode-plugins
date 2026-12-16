@@ -1,0 +1,10 @@
+{
+  "cases": [
+    {
+      "providerId": "canvas",
+      "sample": "sample.drawing",
+      "event": {"type": "change", "nodeId": "label", "payload": {"value": "新订单"}},
+      "webEvent": {"type": "message", "nodeId": "page", "payload": {"op": "move", "id": "start", "x": 140, "y": 210}}
+    }
+  ]
+}

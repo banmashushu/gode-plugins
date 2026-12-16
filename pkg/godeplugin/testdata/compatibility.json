@@ -1,0 +1,26 @@
+{
+  "protocol": 1,
+  "native": ["surface/1", "editor/1", "ui.native/1", "ui.grid/1"],
+  "full": ["surface/1", "editor/1", "panel/1", "ui.native/1", "ui.grid/1", "ui.webview/1"],
+  "rows": [
+    {"name":"standalone-command","manifest":{"contributes":{"commands":[{"id":"export","title":"Export"}],"editors":[{"id":"data","renderers":[{"kind":"native","requires":["ui.grid/2"]}]}]}},
+     "profile":{"legacy":true,"providers":[{"id":"data","point":"editor","alternatives":[["editor/1","surface/1","ui.grid/2","ui.native/1"]]}]},
+     "legacy":"legacy","native":"legacy","full":"legacy"},
+    {"name":"surface-only-command","manifest":{"contributes":{"commands":[{"id":"export","title":"Export"}],"menus":[{"location":"editor.title","target":"data","command":"export"}],"editors":[{"id":"data","renderers":[{"kind":"native","requires":["ui.grid/2"]}]}]}},
+     "profile":{"providers":[{"id":"data","point":"editor","alternatives":[["editor/1","surface/1","ui.grid/2","ui.native/1"]]}]},
+     "legacy":"unsupported","native":"unsupported","full":"unsupported"},
+    {"name":"v1","manifest":{"contributes":{"sidebarViews":[{"id":"legacy"}]}},"legacy":"legacy","native":"legacy","full":"legacy"},
+    {"name":"new-editor","manifest":{"contributes":{"editors":[{"id":"sheet","renderers":[{"kind":"native","requires":["ui.grid/1"]}]}]}},
+     "profile":{"providers":[{"id":"sheet","point":"editor","alternatives":[["editor/1","surface/1","ui.grid/1","ui.native/1"]]}]},
+     "legacy":"unsupported","native":"supported","full":"supported"},
+    {"name":"page-fallback","manifest":{"contributes":{"editors":[{"id":"page","renderers":[{"kind":"webview","entry":"ui/index.html"},{"kind":"native"}]}]}},
+     "profile":{"providers":[{"id":"page","point":"editor","alternatives":[["editor/1","surface/1","ui.webview/1"],["editor/1","surface/1","ui.native/1"]]}]},
+     "legacy":"unsupported","native":"fallback","full":"supported"},
+    {"name":"v1-and-panel","manifest":{"contributes":{"sidebarViews":[{"id":"old"}],"panels":[{"id":"side","renderers":[{"kind":"native"}]}]}},
+     "profile":{"legacy":true,"providers":[{"id":"side","point":"panel","alternatives":[["panel/1","surface/1","ui.native/1"]]}]},
+     "legacy":"legacy","native":"legacy","full":"supported"},
+    {"name":"future-optional","manifest":{"contributes":{"editors":[{"id":"a","renderers":[{"kind":"native","requires":["ui.grid/2"]}]},{"id":"b","renderers":[{"kind":"native"}]}]}},
+     "profile":{"providers":[{"id":"a","point":"editor","alternatives":[["editor/1","surface/1","ui.grid/2","ui.native/1"]]},{"id":"b","point":"editor","alternatives":[["editor/1","surface/1","ui.native/1"]]}]},
+     "legacy":"unsupported","native":"partial","full":"partial"}
+  ]
+}

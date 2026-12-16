@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {"providerId": "delimited", "sample": "sample.csv", "cell": {"row": 0, "column": 1, "kind": "text", "value": "Matcha"}},
+    {"providerId": "delimited", "sample": "sample.tsv", "cell": {"row": 0, "column": 0, "kind": "text", "value": "00991"}},
+    {"providerId": "workbook", "sample": "sample.xlsx", "cell": {"row": 1, "column": 2, "kind": "number", "value": "137"}}
+  ]
+}
