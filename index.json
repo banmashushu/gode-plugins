@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-15T04:22:19Z",
+  "generatedAt": "2026-12-16T06:54:11Z",
   "plugins": [
     {
       "id": "gode.atlassian",
@@ -235,6 +235,88 @@
         }
       ],
       "readmeUrl": "https://raw.githubusercontent.com/banmashushu/gode-plugins/main/plugins/gode.atlassian/README.md"
+    },
+    {
+      "id": "gode.spreadsheet",
+      "name": "Spreadsheet",
+      "publisher": "banmashushu",
+      "category": "editor",
+      "tags": [
+        "csv",
+        "tsv",
+        "xlsx",
+        "grid"
+      ],
+      "summary": "使用 Gode 原生网格编辑 CSV、TSV 和多工作表 XLSX。支持单元格、公式、矩形粘贴和撤销。",
+      "homepage": "https://github.com/banmashushu/gode-plugins",
+      "latest": "0.2.0",
+      "versions": [
+        {
+          "version": "0.2.0",
+          "protocolVersion": 1,
+          "permissions": [
+            "document:read",
+            "document:write"
+          ],
+          "artifacts": {
+            "darwin-arm64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/spreadsheet-v0.2.0/gode-plugin-spreadsheet_0.2.0_darwin-arm64.tar.gz",
+              "sha256": "45ad39e38e4e062aaf55bad22d3ddeb1541a6105efcba75c9c3ad2f80348aa88",
+              "size": 1495155
+            },
+            "darwin-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/spreadsheet-v0.2.0/gode-plugin-spreadsheet_0.2.0_darwin-amd64.tar.gz",
+              "sha256": "2b1d959013fe782b0d3b237673d33ff8d8eff4adaa82e6f49933409d58ceeee9",
+              "size": 1594700
+            },
+            "linux-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/spreadsheet-v0.2.0/gode-plugin-spreadsheet_0.2.0_linux-amd64.tar.gz",
+              "sha256": "bd86b58d0433590fa1c36301dc08d4646ab3b2c68cf1bf51f1d7ca779e11a3c0",
+              "size": 1573448
+            },
+            "linux-arm64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/spreadsheet-v0.2.0/gode-plugin-spreadsheet_0.2.0_linux-arm64.tar.gz",
+              "sha256": "b92a6ac056c7021e2c0349ed99aee71119a0a5937897700d4bf05f4cade1122c",
+              "size": 1444105
+            },
+            "windows-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/spreadsheet-v0.2.0/gode-plugin-spreadsheet_0.2.0_windows-amd64.zip",
+              "sha256": "93cac316289fc465a0145359f6a34e9a391e6473b55f046d190ca93388482e01",
+              "size": 1619889
+            }
+          },
+          "capabilityProfile": {
+            "providers": [
+              {
+                "point": "editor",
+                "id": "delimited",
+                "alternatives": [
+                  [
+                    "editor/1",
+                    "surface/1",
+                    "ui.grid/1",
+                    "ui.native/1"
+                  ]
+                ]
+              },
+              {
+                "point": "editor",
+                "id": "workbook",
+                "alternatives": [
+                  [
+                    "editor/1",
+                    "surface/1",
+                    "ui.grid/1",
+                    "ui.native/1"
+                  ]
+                ]
+              }
+            ]
+          },
+          "minGodeVersion": ">=0.7.16"
+        }
+      ],
+      "readmeUrl": "https://raw.githubusercontent.com/banmashushu/gode-plugins/main/plugins/gode.spreadsheet/README.md"
     }
   ]
 }
