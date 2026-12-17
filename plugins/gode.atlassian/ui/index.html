@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Jira 工作台</title>
+  <link rel="stylesheet" href="jira.css">
+  <script src="/_gode/bridge.js" defer></script>
+  <script src="jira.js" defer></script>
+</head>
+<body>
+  <div id="app" class="app">
+    <header class="topbar">
+      <div class="tabs" id="openTabs" role="tablist" aria-label="已打开工单"></div>
+      <div class="topbar-right">
+        <span id="busyBadge" class="busy-badge" hidden>同步中…</span>
+        <button id="btnToggleSidebar" class="icon-btn active" type="button" title="显示或隐藏左侧列表" aria-label="切换列表">◧</button>
+        <button id="btnToggleDetails" class="icon-btn active" type="button" title="显示或隐藏右侧详情" aria-label="切换详情">◨</button>
+        <button id="btnRefreshAll" class="icon-btn" type="button" title="刷新数据" aria-label="刷新">↻</button>
+      </div>
+    </header>
+
+    <div id="banner" class="banner" role="status" aria-live="polite" hidden></div>
+
+    <div id="unconfigured" class="empty-screen" hidden>
+      <h2>尚未登录 Atlassian Cloud</h2>
+      <p>请先在左侧 Atlassian 插件侧边栏完成 OAuth 2.0 登录，或在插件设置中配置 API Token，然后点击刷新。</p>
+      <button id="btnRetryConfig" class="pill-btn primary" type="button">重新检查连接</button>
+    </div>
+
+    <div id="workspace" class="workspace">
+      <aside id="sidebar" class="sidebar" aria-label="Jira 工单列表">
+        <div class="sb-controls">
+          <div class="sb-search-wrap">
+            <input id="searchInput" class="sb-search" type="search" placeholder="搜索工单号、标题或 JQL（回车）" autocomplete="off">
+          </div>
+          <div class="sb-filter-row">
+            <select id="filterSelect" class="sb-select" aria-label="快速视图"></select>
+            <span id="sbCount" class="sb-count"></span>
+          </div>
+        </div>
+        <div id="sbList" class="sb-list"></div>
+      </aside>
+
+      <main class="main-col">
+        <div id="emptyDetail" class="empty-screen" hidden>
+          <h2>选择一个 Jira 工单</h2>
+          <p>在左侧列表中点击任意工单，即可查看描述、子任务进度与父子层级关系。</p>
+        </div>
+
+        <div id="detailShell" class="detail-shell" hidden>
+          <section id="docHeader" class="doc-header"></section>
+          <div class="doc-split">
+            <div id="docMain" class="doc-main"></div>
+            <aside id="detailsPane" class="details-pane" aria-label="工单信息与层级"></aside>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Create Subtask / Child Modal -->
+  <div id="createModal" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="createModalTitle">
+      <h3 id="createModalTitle">新建子任务</h3>
+      <p id="createModalDesc" class="modal-desc"></p>
+      <label class="field">
+        <span>标题 *</span>
+        <input id="createSummary" class="field-input" maxlength="255" placeholder="例如：补充租户缓存失效单元测试" autocomplete="off">
+      </label>
+      <label class="field">
+        <span>描述（可选）</span>
+        <textarea id="createDesc" class="field-textarea" rows="3" placeholder="补充验收标准或技术说明…"></textarea>
+      </label>
+      <label class="check-field">
+        <input id="createAssignMe" type="checkbox" checked>
+        <span>指派给我</span>
+      </label>
+      <div class="modal-actions">
+        <button id="btnCancelCreate" class="pill-btn" type="button">取消</button>
+        <button id="btnSubmitCreate" class="pill-btn primary" type="button">创建</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Transition Modal -->
+  <div id="transitionModal" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="transitionModalTitle">
+      <h3 id="transitionModalTitle">变更状态</h3>
+      <p id="transitionModalDesc" class="modal-desc"></p>
+      <div id="transitionOptions" class="transition-list"></div>
+      <div class="modal-actions">
+        <button id="btnCancelTransition" class="pill-btn" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Comment Modal -->
+  <div id="commentModal" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="commentModalTitle">
+      <h3 id="commentModalTitle">添加评论</h3>
+      <p id="commentModalDesc" class="modal-desc"></p>
+      <label class="field">
+        <span>评论内容 *</span>
+        <textarea id="commentBody" class="field-textarea" rows="4" placeholder="支持基础 Markdown 段落与列表…"></textarea>
+      </label>
+      <div class="modal-actions">
+        <button id="btnCancelComment" class="pill-btn" type="button">取消</button>
+        <button id="btnSubmitComment" class="pill-btn primary" type="button">发表评论</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Log Time Modal -->
+  <div id="timeModal" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="timeModalTitle">
+      <h3 id="timeModalTitle">登记工时</h3>
+      <p id="timeModalDesc" class="modal-desc"></p>
+      <label class="field">
+        <span>本次工时 *（支持 w / d / h / m）</span>
+        <input id="timeSpentInput" class="field-input" placeholder="例如：1h 30m" autocomplete="off">
+      </label>
+      <label class="field">
+        <span>工作说明（可选）</span>
+        <textarea id="timeCommentInput" class="field-textarea" rows="3" placeholder="简述本次完成的内容…"></textarea>
+      </label>
+      <div class="modal-actions">
+        <button id="btnCancelTime" class="pill-btn" type="button">取消</button>
+        <button id="btnSubmitTime" class="pill-btn primary" type="button">确认登记</button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

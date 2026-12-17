@@ -85,6 +85,12 @@ func (p *AtlassianPlugin) ExecuteAction(ctx context.Context, params godeplugin.A
 		}, nil
 	case "refresh":
 		return godeplugin.ActionExecuteResult{RefreshDocument: true}, nil
+	case "atlassian.jiraWorkspace", "open_workspace":
+		key := resolveIssueKey(params)
+		p.setWorkspaceTarget(ctx, key)
+		return godeplugin.ActionExecuteResult{
+			OpenSurface: &godeplugin.SurfaceTarget{ProviderID: jiraWorkspacePanelID},
+		}, nil
 	case "atlassian.openIssue":
 		return godeplugin.ActionExecuteResult{
 			OpenPromptForm: &godeplugin.PromptFormSpec{

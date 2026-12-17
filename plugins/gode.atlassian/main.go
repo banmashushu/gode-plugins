@@ -14,7 +14,17 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := godeplugin.ServeStdio(ctx, NewAtlassianPlugin()); err != nil {
+	plugin := NewAtlassianPlugin()
+	srv := godeplugin.NewServer(os.Stdout, plugin)
+	if err := srv.RegisterSurface(jiraWorkspacePanelID, plugin, godeplugin.SurfaceOptions{
+		Panel:   true,
+		Native:  true,
+		WebView: true,
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "gode-plugin-atlassian failed to register jira workspace panel: %v\n", err)
+		os.Exit(1)
+	}
+	if err := srv.Serve(ctx, os.Stdin); err != nil {
 		fmt.Fprintf(os.Stderr, "gode-plugin-atlassian exited with error: %v\n", err)
 		os.Exit(1)
 	}

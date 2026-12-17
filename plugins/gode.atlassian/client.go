@@ -438,6 +438,71 @@ type JiraUser struct {
 	EmailAddress string `json:"emailAddress"`
 }
 
+type JiraIssueType struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Subtask        bool   `json:"subtask"`
+	HierarchyLevel int    `json:"hierarchyLevel"`
+}
+
+type JiraIssueStatus struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	StatusCategory struct {
+		Key  string `json:"key"`
+		Name string `json:"name"`
+	} `json:"statusCategory"`
+}
+
+type JiraIssuePriority struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type JiraSubtask struct {
+	ID     string `json:"id"`
+	Key    string `json:"key"`
+	Fields struct {
+		Summary   string             `json:"summary"`
+		Status    JiraIssueStatus    `json:"status"`
+		Priority  *JiraIssuePriority `json:"priority"`
+		IssueType JiraIssueType      `json:"issuetype"`
+	} `json:"fields"`
+}
+
+func (st JiraSubtask) toIssue() JiraIssue {
+	var iss JiraIssue
+	iss.ID = st.ID
+	iss.Key = st.Key
+	iss.Fields.Summary = st.Fields.Summary
+	iss.Fields.Status = st.Fields.Status
+	iss.Fields.Priority = st.Fields.Priority
+	iss.Fields.IssueType = st.Fields.IssueType
+	return iss
+}
+
+func isEpicIssueType(t JiraIssueType) bool {
+	if t.HierarchyLevel > 0 {
+		return true
+	}
+	name := strings.TrimSpace(t.Name)
+	return strings.EqualFold(name, "epic") || strings.Contains(name, "史诗") || strings.Contains(name, "史詩")
+}
+
+func isJiraStatusDone(st JiraIssueStatus) bool {
+	if cat := strings.TrimSpace(st.StatusCategory.Key); cat != "" {
+		return strings.EqualFold(cat, "done")
+	}
+	name := strings.ToLower(strings.TrimSpace(st.Name))
+	return name == "done" || name == "closed" || name == "resolved" || name == "已完成" || name == "已关闭" || name == "完成"
+}
+
+type JiraSearchPage struct {
+	Issues        []JiraIssue `json:"issues"`
+	NextPageToken string      `json:"nextPageToken"`
+	IsLast        *bool       `json:"isLast"`
+}
+
 type JiraIssue struct {
 	StartDate string `json:"-"`
 	Sprint    string `json:"-"`
@@ -449,31 +514,21 @@ type JiraIssue struct {
 		Parent      *struct {
 			Key    string `json:"key"`
 			Fields struct {
-				Summary string `json:"summary"`
+				Summary   string          `json:"summary"`
+				Status    JiraIssueStatus `json:"status"`
+				IssueType JiraIssueType   `json:"issuetype"`
 			} `json:"fields"`
 		} `json:"parent"`
-		Status struct {
-			ID             string `json:"id"`
-			Name           string `json:"name"`
-			StatusCategory struct {
-				Key  string `json:"key"`
-				Name string `json:"name"`
-			} `json:"statusCategory"`
-		} `json:"status"`
-		Priority *struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"priority"`
-		IssueType struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"issuetype"`
-		Assignee *JiraUser `json:"assignee"`
-		Reporter *JiraUser `json:"reporter"`
-		Labels   []string  `json:"labels"`
-		Updated  string    `json:"updated"`
-		DueDate  string    `json:"duedate"`
-		Comment  *struct {
+		Subtasks  []JiraSubtask      `json:"subtasks"`
+		Status    JiraIssueStatus    `json:"status"`
+		Priority  *JiraIssuePriority `json:"priority"`
+		IssueType JiraIssueType      `json:"issuetype"`
+		Assignee  *JiraUser          `json:"assignee"`
+		Reporter  *JiraUser          `json:"reporter"`
+		Labels    []string           `json:"labels"`
+		Updated   string             `json:"updated"`
+		DueDate   string             `json:"duedate"`
+		Comment   *struct {
 			Comments []JiraComment `json:"comments"`
 		} `json:"comment"`
 		Attachment           []JiraAttachment `json:"attachment"`
@@ -538,13 +593,70 @@ func (c *CloudClient) SearchJira(ctx context.Context, jql string, maxResults int
 	return out.Issues, err
 }
 
+func (c *CloudClient) SearchJiraChildren(ctx context.Context, parentKey, cursor string, maxResults int) (JiraSearchPage, error) {
+	key := strings.ToUpper(strings.TrimSpace(parentKey))
+	if !jiraKeyExactRe.MatchString(key) {
+		return JiraSearchPage{}, fmt.Errorf("无效的父工单号 %q", parentKey)
+	}
+	if maxResults <= 0 || maxResults > 50 {
+		maxResults = 30
+	}
+	payload := map[string]any{
+		"jql":        fmt.Sprintf("parent = %s ORDER BY created ASC, key ASC", key),
+		"maxResults": maxResults,
+		"fields":     []string{"summary", "status", "priority", "issuetype", "assignee", "updated", "duedate", "timeestimate", "timetracking", "subtasks"},
+	}
+	if strings.TrimSpace(cursor) != "" {
+		payload["nextPageToken"] = strings.TrimSpace(cursor)
+	}
+	var page JiraSearchPage
+	if err := c.doJSON(ctx, http.MethodPost, "/rest/api/3/search/jql", payload, &page); err != nil {
+		return page, err
+	}
+	filtered := page.Issues[:0]
+	for _, iss := range page.Issues {
+		k := strings.ToUpper(strings.TrimSpace(iss.Key))
+		if !jiraKeyExactRe.MatchString(k) || strings.EqualFold(k, key) {
+			continue
+		}
+		iss.Key = k
+		filtered = append(filtered, iss)
+	}
+	page.Issues = filtered
+	return page, nil
+}
+
+func mergeJiraChildren(enriched []JiraIssue, fallback []JiraSubtask, parentKey string) []JiraIssue {
+	seen := make(map[string]struct{}, len(enriched)+len(fallback))
+	out := make([]JiraIssue, 0, len(enriched)+len(fallback))
+	appendIssue := func(iss JiraIssue) {
+		k := strings.ToUpper(strings.TrimSpace(iss.Key))
+		if !jiraKeyExactRe.MatchString(k) || strings.EqualFold(k, parentKey) {
+			return
+		}
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		iss.Key = k
+		out = append(out, iss)
+	}
+	for _, iss := range enriched {
+		appendIssue(iss)
+	}
+	for _, st := range fallback {
+		appendIssue(st.toIssue())
+	}
+	return out
+}
+
 func (c *CloudClient) GetJiraIssue(ctx context.Context, key string) (JiraIssue, error) {
 	return c.jiraDetails(ctx, key, "10015")
 }
 
 func (c *CloudClient) jiraDetails(ctx context.Context, key, start string) (JiraIssue, error) {
 	startField := "customfield_" + start
-	fields := "summary,description,parent,status,priority,assignee,reporter,issuetype,labels,comment,attachment,updated,duedate,customfield_10020," + startField + "," + jiraTimeFields
+	fields := "summary,description,parent,subtasks,status,priority,assignee,reporter,issuetype,labels,comment,attachment,updated,duedate,customfield_10020," + startField + "," + jiraTimeFields
 	var issue JiraIssue
 	var raw json.RawMessage
 	if err := c.doJSON(ctx, http.MethodGet, "/rest/api/3/issue/"+url.PathEscape(key)+"?fields="+fields, nil, &raw); err != nil {
@@ -598,6 +710,82 @@ func (c *CloudClient) transitionJiraIssue(ctx context.Context, key, transitionID
 		c.documents.clear()
 	}
 	return err
+}
+
+func (c *CloudClient) GetProjectIssueTypes(ctx context.Context, projectKey string) ([]JiraIssueType, error) {
+	proj := strings.ToUpper(strings.TrimSpace(projectKey))
+	if proj == "" {
+		return nil, fmt.Errorf("项目标识为空")
+	}
+	var out struct {
+		IssueTypes []JiraIssueType `json:"issueTypes"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/rest/api/3/project/"+url.PathEscape(proj), nil, &out); err != nil {
+		return nil, err
+	}
+	return out.IssueTypes, nil
+}
+
+func (c *CloudClient) CreateJiraChildIssue(ctx context.Context, parentKey string, parentIsEpic bool, summary, description, assigneeAccountID string) (string, error) {
+	pKey := strings.ToUpper(strings.TrimSpace(parentKey))
+	if !jiraKeyExactRe.MatchString(pKey) {
+		return "", fmt.Errorf("无效的父工单号 %q", parentKey)
+	}
+	summary = strings.TrimSpace(summary)
+	if summary == "" {
+		return "", fmt.Errorf("请输入子任务标题")
+	}
+	projectKey, _, ok := strings.Cut(pKey, "-")
+	if !ok || projectKey == "" {
+		return "", fmt.Errorf("无法从 %q 解析项目标识", pKey)
+	}
+
+	issueTypeField := map[string]any{"name": "Sub-task"}
+	if parentIsEpic {
+		issueTypeField = map[string]any{"name": "Task"}
+	}
+	if types, err := c.GetProjectIssueTypes(ctx, projectKey); err == nil && len(types) > 0 {
+		if !parentIsEpic {
+			for _, it := range types {
+				if it.Subtask && it.ID != "" {
+					issueTypeField = map[string]any{"id": it.ID}
+					break
+				}
+			}
+		} else {
+			for _, it := range types {
+				if !it.Subtask && !isEpicIssueType(it) && it.ID != "" {
+					if strings.EqualFold(it.Name, "Task") || strings.EqualFold(it.Name, "Story") || strings.Contains(it.Name, "任务") || strings.Contains(it.Name, "故事") {
+						issueTypeField = map[string]any{"id": it.ID}
+						break
+					}
+					issueTypeField = map[string]any{"id": it.ID}
+				}
+			}
+		}
+	}
+
+	fields := map[string]any{
+		"project":   map[string]string{"key": projectKey},
+		"parent":    map[string]string{"key": pKey},
+		"issuetype": issueTypeField,
+		"summary":   summary,
+	}
+	if desc := strings.TrimSpace(description); desc != "" {
+		fields["description"] = MarkdownToSimpleADF(desc)
+	}
+	if acc := strings.TrimSpace(assigneeAccountID); acc != "" {
+		fields["assignee"] = map[string]string{"accountId": acc}
+	}
+	var created struct {
+		ID  string `json:"id"`
+		Key string `json:"key"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/rest/api/3/issue", map[string]any{"fields": fields}, &created); err != nil {
+		return "", err
+	}
+	c.documents.clear()
+	return strings.ToUpper(strings.TrimSpace(created.Key)), nil
 }
 
 func (c *CloudClient) AddJiraComment(ctx context.Context, key, markdown string) error {

@@ -79,6 +79,21 @@ func (p *AtlassianPlugin) openJiraDocument(ctx context.Context, cl *CloudClient,
 		return godeplugin.DocumentView{}, err
 	}
 
+	type childResult struct {
+		page JiraSearchPage
+		err  error
+	}
+	var childCh chan childResult
+	if len(issue.Fields.Subtasks) > 0 || isEpicIssueType(issue.Fields.IssueType) {
+		childCh = make(chan childResult, 1)
+		childCtx, childCancel := context.WithTimeout(ctx, 4*time.Second)
+		defer childCancel()
+		go func() {
+			page, err := cl.SearchJiraChildren(childCtx, issue.Key, "", 50)
+			childCh <- childResult{page: page, err: err}
+		}()
+	}
+
 	// Map Jira attachments by ID/filename -> authenticated asset proxy URI.
 	attByID := map[string]string{}
 	attByName := map[string]string{}
@@ -243,6 +258,7 @@ func (p *AtlassianPlugin) openJiraDocument(ctx context.Context, cl *CloudClient,
 		Actions: []godeplugin.ActionButton{
 			{ID: "run_task", Label: "一键执行任务", Primary: true, Icon: "play", Payload: issue.Key},
 			{ID: "send_to_ai", Label: "发送到 AI 对话", Icon: "chat", Payload: issue.Key},
+			{ID: "open_workspace", Label: "父子任务视图", Payload: issue.Key},
 			{ID: "transition", Label: "变更状态", Payload: issue.Key},
 			{ID: "time_log", Label: "登记工时", Icon: "clock", Payload: issue.Key + "|" + issue.worklogDefault()},
 			{ID: "add_comment", Label: "添加评论", Payload: issue.Key},
@@ -257,6 +273,18 @@ func (p *AtlassianPlugin) openJiraDocument(ctx context.Context, cl *CloudClient,
 	doc.Details = issueDetails(issue)
 	doc.Details.ProgressActionID = "time_log"
 	addJiraParent(&doc, issue, cl.SiteURL)
+	var children []JiraIssue
+	var hasMoreChildren bool
+	if childCh != nil {
+		res := <-childCh
+		if res.err == nil {
+			children = mergeJiraChildren(res.page.Issues, issue.Fields.Subtasks, issue.Key)
+			hasMoreChildren = res.page.NextPageToken != "" || (res.page.IsLast != nil && !*res.page.IsLast)
+		} else {
+			children = mergeJiraChildren(nil, issue.Fields.Subtasks, issue.Key)
+		}
+	}
+	addJiraChildren(&doc, issue, children, hasMoreChildren, cl.SiteURL)
 	cl.documents.put(doc)
 	return doc, nil
 }
@@ -282,6 +310,111 @@ func addJiraParent(doc *godeplugin.DocumentView, issue JiraIssue, siteURL string
 		label += " · " + jiraTimeText(link.Subtitle)
 	}
 	doc.MarkdownBody = fmt.Sprintf("**父任务** [%s](%s)\n\n%s", label, link.DocumentURI, doc.MarkdownBody)
+}
+
+func jiraTableText(s string) string {
+	return strings.ReplaceAll(jiraTimeText(s), "|", "\\|")
+}
+
+// Child issue navigation belongs to the issue (Details.Related + body table),
+// keeping doc.LinkedItems strictly for AI-attached technical specs/plans.
+func addJiraChildren(doc *godeplugin.DocumentView, issue JiraIssue, children []JiraIssue, hasMore bool, siteURL string) {
+	if len(children) == 0 {
+		return
+	}
+	epic := isEpicIssueType(issue.Fields.IssueType)
+	heading := "子任务"
+	defaultPrefix := "子任务"
+	if epic {
+		heading = "子工单"
+		defaultPrefix = "子工单"
+	}
+
+	done := 0
+	for _, ch := range children {
+		if isJiraStatusDone(ch.Fields.Status) {
+			done++
+		}
+	}
+	pct := done * 100 / len(children)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n\n## %s（%d/%d 已完成 · %d%%）\n\n", heading, done, len(children), pct)
+	b.WriteString("| 工单 | 标题 | 状态 | 经办人 | 截止 / 剩余 |\n")
+	b.WriteString("| --- | --- | --- | --- | --- |\n")
+
+	for _, ch := range children {
+		chKey := strings.ToUpper(strings.TrimSpace(ch.Key))
+		if !jiraKeyExactRe.MatchString(chKey) || strings.EqualFold(chKey, issue.Key) {
+			continue
+		}
+		uri := jiraTimeURI("jira", chKey)
+		extURL := siteURL + "/browse/" + chKey
+		statusName := strings.TrimSpace(ch.Fields.Status.Name)
+		doneMark := isJiraStatusDone(ch.Fields.Status)
+
+		prefix := defaultPrefix
+		if epic && strings.TrimSpace(ch.Fields.IssueType.Name) != "" {
+			prefix = strings.TrimSpace(ch.Fields.IssueType.Name)
+		}
+		relTitle := prefix + " · " + chKey
+		if statusName != "" {
+			relTitle += " · " + statusName
+		}
+		var subParts []string
+		if summary := strings.TrimSpace(ch.Fields.Summary); summary != "" {
+			subParts = append(subParts, summary)
+		}
+		assignee := ""
+		if ch.Fields.Assignee != nil {
+			assignee = strings.TrimSpace(ch.Fields.Assignee.DisplayName)
+			if assignee != "" {
+				subParts = append(subParts, assignee)
+			}
+		}
+		doc.Details.Related = append(doc.Details.Related, godeplugin.LinkedItem{
+			ID:          chKey,
+			Title:       relTitle,
+			Subtitle:    strings.Join(subParts, " · "),
+			DocumentURI: uri,
+			ExternalURL: extURL,
+			SidebarTab:  "jira",
+		})
+
+		summaryCell := jiraTableText(ch.Fields.Summary)
+		if summaryCell == "" {
+			summaryCell = "—"
+		}
+		statusCell := jiraTableText(statusName)
+		if statusCell == "" {
+			statusCell = "—"
+		} else if doneMark {
+			statusCell = "✓ " + statusCell
+		}
+		assigneeCell := jiraTableText(assignee)
+		if assigneeCell == "" {
+			assigneeCell = "—"
+		}
+		var timing []string
+		if due := strings.TrimSpace(ch.Fields.DueDate); due != "" {
+			timing = append(timing, jiraTableText(due))
+		}
+		if !doneMark {
+			if left := jiraTimeDuration(ch.Fields.TimeTracking.RemainingEstimate, cmp.Or(ch.Fields.TimeTracking.RemainingEstimateSeconds, ch.Fields.TimeEstimate)); left != "" {
+				timing = append(timing, "余 "+jiraTableText(left))
+			}
+		}
+		timingCell := "—"
+		if len(timing) > 0 {
+			timingCell = strings.Join(timing, " · ")
+		}
+
+		fmt.Fprintf(&b, "| [%s](%s) | %s | %s | %s | %s |\n", chKey, uri, summaryCell, statusCell, assigneeCell, timingCell)
+	}
+	if hasMore {
+		fmt.Fprintf(&b, "\n_（仅展示前 %d 条，其余可在侧边栏展开或点击右上角在浏览器查看）_\n", len(children))
+	}
+	doc.MarkdownBody += b.String()
 }
 
 func (p *AtlassianPlugin) openConfluenceDocument(ctx context.Context, cl *CloudClient, pageID string) (godeplugin.DocumentView, error) {

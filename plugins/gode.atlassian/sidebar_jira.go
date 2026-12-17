@@ -241,12 +241,63 @@ func jiraItem(cl *CloudClient, iss JiraIssue) godeplugin.ViewItem {
 		ID: "jira:" + iss.Key, Title: iss.Key + " " + f.Summary, Subtitle: strings.Join(parts, " · "), Badge: f.Status.Name,
 		BadgeTone: statusTone(f.Status.StatusCategory.Key), Icon: "issue", DocumentURI: pluginRoot + "jira/" + iss.Key,
 		ContextActions: []godeplugin.ContextAction{
+			{ID: "open_workspace", Label: "在父子任务工作台打开", Payload: iss.Key},
 			{ID: "run_task", Label: "一键执行任务...", Icon: "play", Payload: iss.Key},
 			{ID: "send_to_ai", Label: "发送到 AI 对话", Icon: "chat", Payload: iss.Key},
 			{ID: "copy_branch", Label: "复制建议分支名", Payload: iss.Key + "|" + f.Summary},
 			{ID: "open_browser", Label: "在浏览器中打开", Payload: cl.SiteURL + "/browse/" + iss.Key},
 		},
 	}
+}
+
+func countDoneSubtasks(subs []JiraSubtask) int {
+	done := 0
+	for _, st := range subs {
+		if isJiraStatusDone(st.Fields.Status) {
+			done++
+		}
+	}
+	return done
+}
+
+func jiraChildTreeItem(cl *CloudClient, iss JiraIssue, now time.Time) godeplugin.ViewItem {
+	item := jiraItem(cl, iss)
+	f := iss.Fields
+	item.Icon = "status"
+	var parts []string
+	if f.Assignee != nil && strings.TrimSpace(f.Assignee.DisplayName) != "" {
+		parts = append(parts, strings.TrimSpace(f.Assignee.DisplayName))
+	}
+	done := isJiraStatusDone(f.Status)
+	if !done {
+		if left := jiraTimeDuration(f.TimeTracking.RemainingEstimate, cmp.Or(f.TimeTracking.RemainingEstimateSeconds, f.TimeEstimate)); left != "" {
+			parts = append(parts, "余 "+left)
+		}
+	}
+	if date, e := time.Parse(time.DateOnly, f.DueDate); e == nil {
+		today, _ := time.Parse(time.DateOnly, now.Format(time.DateOnly))
+		days := int(date.Sub(today).Hours() / 24)
+		switch {
+		case !done && days < 0:
+			parts = append(parts, fmt.Sprintf("逾期 %d 天", -days))
+		case !done && days == 0:
+			parts = append(parts, "今天截止")
+		case !done && days == 1:
+			parts = append(parts, "明天截止")
+		default:
+			parts = append(parts, date.Format("01/02")+" 截止")
+		}
+	}
+	if total := len(f.Subtasks); total > 0 {
+		item.HasChildren = true
+		parts = append(parts, fmt.Sprintf("子任务 %d/%d", countDoneSubtasks(f.Subtasks), total))
+	} else if isEpicIssueType(f.IssueType) {
+		item.HasChildren = true
+	}
+	if len(parts) > 0 {
+		item.Subtitle = strings.Join(parts, " · ")
+	}
+	return item
 }
 
 func issueCard(cl *CloudClient, iss JiraIssue, now time.Time, smart bool) godeplugin.ViewItem {
@@ -268,7 +319,7 @@ func issueCard(cl *CloudClient, iss JiraIssue, now time.Time, smart bool) godepl
 	if kind := strings.ToLower(f.IssueType.Name); strings.Contains(kind, "bug") || strings.Contains(kind, "缺陷") {
 		item.Icon = "bug"
 	}
-	done := f.Status.StatusCategory.Key == "done"
+	done := isJiraStatusDone(f.Status)
 	rank := 2
 	if done {
 		rank = 3
@@ -279,6 +330,23 @@ func issueCard(cl *CloudClient, iss JiraIssue, now time.Time, smart bool) godepl
 		if left := jiraTimeDuration(f.TimeTracking.RemainingEstimate, cmp.Or(f.TimeTracking.RemainingEstimateSeconds, f.TimeEstimate)); left != "" {
 			info.Remaining = "余 " + left
 		}
+	}
+	if total := len(f.Subtasks); total > 0 {
+		subDone := countDoneSubtasks(f.Subtasks)
+		item.HasChildren = true
+		subLabel := fmt.Sprintf("子任务 %d/%d", subDone, total)
+		if item.Subtitle != "" {
+			item.Subtitle += " · " + subLabel
+		} else {
+			item.Subtitle = subLabel
+		}
+		if info.Remaining != "" {
+			info.Remaining += fmt.Sprintf(" · %d/%d", subDone, total)
+		} else {
+			info.Remaining = subLabel
+		}
+	} else if isEpicIssueType(f.IssueType) {
+		item.HasChildren = true
 	}
 	if date, e := time.Parse(time.DateOnly, f.DueDate); e == nil {
 		today, _ := time.Parse(time.DateOnly, now.Format(time.DateOnly))
@@ -303,6 +371,31 @@ func issueCard(cl *CloudClient, iss JiraIssue, now time.Time, smart bool) godepl
 	return item
 }
 
+func (p *AtlassianPlugin) jiraSidebarChildren(ctx context.Context, cl *CloudClient, tabs []godeplugin.ViewTab, req godeplugin.ViewQueryParams, parentID string) (godeplugin.ViewQueryResult, error) {
+	res := godeplugin.ViewQueryResult{ActiveTab: "jira", ActiveFilt: req.FilterID, Tabs: tabs, Filters: jiraViews, CacheSeconds: 60}
+	parentKey := strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(parentID, "jira:")))
+	if !jiraKeyExactRe.MatchString(parentKey) {
+		return res, fmt.Errorf("无效的父工单号 %q", parentID)
+	}
+	page, err := cl.SearchJiraChildren(ctx, parentKey, req.Cursor, 30)
+	if err != nil {
+		return res, err
+	}
+	if page.IsLast == nil || !*page.IsLast {
+		if page.NextPageToken == req.Cursor && req.Cursor != "" || page.IsLast != nil && page.NextPageToken == "" {
+			return res, fmt.Errorf("Jira 分页标记无效，请刷新重试")
+		}
+		res.NextCursor = page.NextPageToken
+	}
+	now := time.Now()
+	for _, iss := range page.Issues {
+		if iss.Key != "" {
+			res.Items = append(res.Items, jiraChildTreeItem(cl, iss, now))
+		}
+	}
+	return res, nil
+}
+
 func (p *AtlassianPlugin) jiraSidebar(ctx context.Context, cl *CloudClient, defaultJQL string, tabs []godeplugin.ViewTab, req godeplugin.ViewQueryParams) (godeplugin.ViewQueryResult, error) {
 	p.mu.RLock()
 	start := cmp.Or(p.workloadConfig.startField, "10015")
@@ -311,16 +404,15 @@ func (p *AtlassianPlugin) jiraSidebar(ctx context.Context, cl *CloudClient, defa
 	if !slices.ContainsFunc(jiraViews, func(v godeplugin.ViewFilter) bool { return v.ID == req.FilterID }) {
 		req.FilterID = "my_open"
 	}
+	if parentID := strings.TrimSpace(req.ParentID); parentID != "" {
+		return p.jiraSidebarChildren(ctx, cl, tabs, req, parentID)
+	}
 	res := godeplugin.ViewQueryResult{ActiveTab: "jira", ActiveFilt: req.FilterID, Tabs: tabs, Filters: jiraViews, SearchPlaceholder: "搜索工单号、标题或 JQL", CacheSeconds: 60}
 	req.Options = cl.sidebar.jiraOptions(req.Options)
 	jql, hint, smart, err := sidebarJQL(req, defaultJQL, "cf["+start+"]", now)
-	var page struct {
-		Issues        []JiraIssue
-		NextPageToken string
-		IsLast        *bool
-	}
+	var page JiraSearchPage
 	if err == nil {
-		payload := map[string]any{"jql": jql, "maxResults": 30, "fields": []string{"summary", "status", "priority", "issuetype", "assignee", "updated", "duedate", "timeestimate"}}
+		payload := map[string]any{"jql": jql, "maxResults": 30, "fields": []string{"summary", "status", "priority", "issuetype", "assignee", "updated", "duedate", "timeestimate", "subtasks"}}
 		if req.Cursor != "" {
 			payload["nextPageToken"] = req.Cursor
 		}
