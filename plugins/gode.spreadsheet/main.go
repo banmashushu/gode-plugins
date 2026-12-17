@@ -21,7 +21,7 @@ func (handler) Initialize(_ context.Context, init gp.InitParams) (gp.InitResult,
 	if init.ProtocolVersion != gp.ProtocolVersion || len(gp.NegotiateCapabilities(init.HostCapabilities, required)) != len(required) {
 		return gp.InitResult{}, problem(gp.CodeUnsupported, "Spreadsheet requires a Gode build with surface/1, editor/1, ui.native/1 and ui.grid/1")
 	}
-	return gp.InitResult{Name: "Spreadsheet", Version: "0.2.0", ProtocolVersion: gp.ProtocolVersion}, nil
+	return gp.InitResult{Name: "Spreadsheet", Version: "0.2.1", ProtocolVersion: gp.ProtocolVersion}, nil
 }
 
 func main() {

@@ -1,6 +1,6 @@
 # Spreadsheet · CSV、TSV 与 XLSX 编辑器
 
-`gode.spreadsheet` 0.2.0 在同一个本机插件中提供两个文件编辑器。`delimited` 负责 UTF-8 分隔文本，`workbook` 基于开源组件 [excelize/v2](https://github.com/qax-os/excelize) 负责 XLSX 二进制工作簿解析、公式计算与回写。两者使用 Gode 原生网格，权限只有 `document:read` 和 `document:write`。无需安装 Office、Python 或浏览器。
+`gode.spreadsheet` 0.2.1 在同一个本机插件中提供两个文件编辑器。`delimited` 负责 UTF-8 分隔文本，`workbook` 基于开源组件 [excelize/v2](https://github.com/qax-os/excelize) 负责 XLSX 二进制工作簿解析、公式计算与回写。两者使用 Gode 原生网格，权限只有 `document:read` 和 `document:write`。无需安装 Office、Python 或浏览器。
 
 ## 安装与打开
 
