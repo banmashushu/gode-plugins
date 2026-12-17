@@ -7,7 +7,7 @@
   "category": "productivity",
   "tags": ["diagram", "drawing", "画布", "流程图"],
   "homepage": "https://github.com/banmashushu/gode-plugins",
-  "engines": {"gode": ">=0.7.16", "protocol": 1},
+  "engines": {"gode": ">=0.7.20", "protocol": 1},
   "runtime": {
     "kind": "stdio-rpc",
     "entry": {
@@ -25,7 +25,7 @@
       "source": "bytes", "access": "edit",
       "renderers": [
         {"kind": "webview", "entry": "ui/index.html", "resources": ["ui/canvas.css", "ui/canvas.js"]},
-        {"kind": "native"}
+        {"kind": "native", "requires": ["ui.canvas/1"]}
       ]
     }],
     "panels": [

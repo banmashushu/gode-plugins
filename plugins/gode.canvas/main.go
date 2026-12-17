@@ -59,7 +59,7 @@ func (p *plugin) ExecuteAction(_ context.Context, a gp.ActionExecuteParams) (gp.
 func main() {
 	p := new(plugin)
 	s := gp.NewServer(os.Stdout, p)
-	if err := s.RegisterSurface("canvas", p, gp.SurfaceOptions{Native: true, WebView: true}); err != nil {
+	if err := s.RegisterSurface("canvas", p, gp.SurfaceOptions{Native: true, WebView: true, Canvas: true}); err != nil {
 		log.Fatal(err)
 	}
 	for _, id := range []string{"library", "activity", "guide"} {

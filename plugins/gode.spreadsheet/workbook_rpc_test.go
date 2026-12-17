@@ -153,8 +153,8 @@ func TestWorkbookStdioAndManifest(t *testing.T) {
 	}
 	q.Revision = 1
 	call(gp.MethodSurfaceQuery, q, &page)
-	if page.Rows[1].Cells[2].Value != "126" || page.Rows[1].Cells[4].Display != "" {
-		t.Fatal("stale grid data")
+	if page.Rows[1].Cells[2].Value != "126" || page.Rows[1].Cells[4].Display != "12,411.00" {
+		t.Fatalf("stale grid data: c2=%+v e2=%+v", page.Rows[1].Cells[2], page.Rows[1].Cells[4])
 	}
 	var info gp.PrepareSaveResult
 	call(gp.MethodSurfacePrepareSave, gp.PrepareSaveRequest{SessionID: "book", SaveID: "s", Purpose: "save", Revision: 1}, &info)

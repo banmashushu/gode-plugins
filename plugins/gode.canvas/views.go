@@ -35,7 +35,7 @@ func (s *drawing) View(ctx context.Context, r gp.ViewRequest) (gp.ViewResult, er
 	}
 	v := s.views[r.ViewID]
 	if v == nil {
-		v = &drawingView{version: 1}
+		v = &drawingView{version: 1, sceneVersion: 1}
 		s.views[r.ViewID] = v
 	}
 	d := s.frames[s.cursor].board
@@ -50,13 +50,60 @@ func (s *drawing) View(ctx context.Context, r gp.ViewRequest) (gp.ViewResult, er
 			out.Root.Events = []string{"message"}
 		}
 	} else {
-		out.Root = d.nativeView(v, s.req.Mode == "read")
+		out.Root = d.nativeView(v, s.req.Mode == "read", s.hasCanvasCap())
 	}
 	return out, ctx.Err()
 }
 
-func (d diagram) nativeView(v *drawingView, ro bool) *gp.Node {
-	root := column("drawing", text("heading", fmt.Sprintf("原生节点编辑器 · %d 个节点，%d 条连线", len(d.Nodes), len(d.Edges)), "accent"), input("title", "画布名称", d.Title, ro))
+func (d diagram) nativeView(v *drawingView, ro, withCanvas bool) *gp.Node {
+	heading := fmt.Sprintf("原生节点编辑器 · %d 个节点，%d 条连线", len(d.Nodes), len(d.Edges))
+	if withCanvas {
+		heading = fmt.Sprintf("原生矢量画布 · %d 个节点，%d 条连线（支持拖拽与滚轮缩放）", len(d.Nodes), len(d.Edges))
+	}
+	root := column("drawing", text("heading", heading, "accent"))
+	if withCanvas {
+		worldW, worldH := float32(1200), float32(720)
+		for _, n := range d.Nodes {
+			if fw := float32(n.X) + canvasNodeW + 120; fw > worldW {
+				worldW = fw
+			}
+			if fh := float32(n.Y) + canvasNodeH + 120; fh > worldH {
+				worldH = fh
+			}
+		}
+		if worldW > gp.MaxCanvasWorld {
+			worldW = gp.MaxCanvasWorld
+		}
+		if worldH > gp.MaxCanvasWorld {
+			worldH = gp.MaxCanvasWorld
+		}
+		events := []string{"canvas.click"}
+		if !ro {
+			events = append(events, "canvas.dragEnd")
+		}
+		root.Children = append(root.Children, gp.Node{
+			ID:     "board",
+			Type:   "canvas",
+			Events: events,
+			Props: gp.NodeProps{
+				Grow:     1,
+				ReadOnly: ro,
+				Canvas: &gp.CanvasProps{
+					Label:        d.Title,
+					WorldWidth:   worldW,
+					WorldHeight:  worldH,
+					MinZoom:      0.25,
+					MaxZoom:      4.0,
+					GridStyle:    "dots",
+					GridSpacing:  24,
+					PanZoom:      true,
+					Interactive:  true,
+					SceneVersion: v.sceneVersion,
+				},
+			},
+		})
+	}
+	root.Children = append(root.Children, input("title", "画布名称", d.Title, ro))
 	if len(d.Nodes) > 0 {
 		i := d.find(v.selected)
 		if i < 0 {
@@ -101,6 +148,32 @@ func (d diagram) nativeView(v *drawingView, ro bool) *gp.Node {
 }
 
 func (d diagram) nativeOperation(v *drawingView, r gp.EventRequest) (operation, error) {
+	if r.Type == "canvas.dragEnd" && r.NodeID == "board" {
+		var p gp.CanvasDragPayload
+		if json.Unmarshal(r.Payload, &p) != nil {
+			return operation{}, problem("无效的画布拖拽数据")
+		}
+		if p.SceneVersion != v.sceneVersion {
+			return operation{}, &gp.RPCError{Code: gp.CodeStale, Message: "画布场景已过期"}
+		}
+		i := d.find(p.HitID)
+		if i < 0 {
+			return operation{}, problem("拖拽的节点不存在")
+		}
+		nx := d.Nodes[i].X + int(p.X-p.StartX)
+		ny := d.Nodes[i].Y + int(p.Y-p.StartY)
+		if nx < 0 {
+			nx = 0
+		} else if nx > maxCoordinate {
+			nx = maxCoordinate
+		}
+		if ny < 0 {
+			ny = 0
+		} else if ny > maxCoordinate {
+			ny = maxCoordinate
+		}
+		return operation{Op: "move", ID: p.HitID, X: &nx, Y: &ny}, nil
+	}
 	if r.Type == "activate" && (r.NodeID == "add" || r.NodeID == "delete") {
 		return operation{Op: r.NodeID, ID: v.selected}, nil
 	}

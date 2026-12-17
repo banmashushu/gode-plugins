@@ -160,3 +160,77 @@ func TestCanvasUnicodeAndBlankFile(t *testing.T) {
 		t.Fatal("empty file did not round-trip")
 	}
 }
+
+func TestCanvasNativeVectorSceneAndDrag(t *testing.T) {
+	data, err := os.ReadFile("sample.drawing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	caps := gp.CapabilityList{gp.CapabilityNative, gp.CapabilityCanvas}
+	rawSess, st, err := new(plugin).Open(t.Context(), gp.OpenRequest{
+		SessionID:          "doc-vec",
+		ProviderID:         "canvas",
+		Renderer:           "native",
+		Mode:               "edit",
+		Source:             &gp.Source{Kind: "bytes", Name: "sample.drawing"},
+		RenderCapabilities: &caps,
+	}, memory{bytes.NewReader(data)})
+	if err != nil || st.Revision != 0 {
+		t.Fatalf("open: %v %+v", err, st)
+	}
+	s := rawSess.(*drawing)
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+	view, err := s.View(t.Context(), gp.ViewRequest{SessionID: "doc-vec", ViewID: "main", Revision: 0})
+	if err != nil {
+		t.Fatalf("view: %v", err)
+	}
+	if err := gp.ValidateSurfaceViewWithCapabilities(view, "native", []string{gp.CapabilityNative, gp.CapabilityCanvas}); err != nil {
+		t.Fatalf("validate view: %v", err)
+	}
+	if !gp.HasCanvas(view.Root) {
+		t.Fatal("expected native view with ui.canvas/1 to contain a canvas node")
+	}
+
+	cvReq := gp.CanvasRequest{SessionID: "doc-vec", ViewID: "main", NodeID: "board", Revision: 0, ViewVersion: view.ViewVersion, SceneVersion: 1}
+	scene, err := s.Canvas(t.Context(), cvReq)
+	if err != nil {
+		t.Fatalf("Canvas(): %v", err)
+	}
+	if err := gp.ValidateCanvasScene(cvReq, scene); err != nil {
+		t.Fatalf("ValidateCanvasScene: %v", err)
+	}
+	if len(scene.HitRegions) != len(s.frames[s.cursor].board.Nodes) {
+		t.Fatalf("expected %d hit regions, got %d", len(s.frames[s.cursor].board.Nodes), len(scene.HitRegions))
+	}
+
+	// Click selects another node without mutating document revision.
+	clickRaw, _ := json.Marshal(gp.CanvasClickPayload{HitID: "check", SceneVersion: 1, X: 260, Y: 140, ViewX: 260, ViewY: 140, Zoom: 1, Button: "left"})
+	clickRes, err := s.Event(t.Context(), gp.EventRequest{
+		SessionID: "doc-vec", ViewID: "main", NodeID: "board", Type: "canvas.click",
+		Payload: clickRaw, ViewVersion: view.ViewVersion, BaseRevision: 0,
+	})
+	if err != nil || clickRes.Revision != 0 || clickRes.Refresh != "view" {
+		t.Fatalf("canvas.click failed: res=%+v err=%v", clickRes, err)
+	}
+
+	// Drag moves the node and increments revision.
+	view2, err := s.View(t.Context(), gp.ViewRequest{SessionID: "doc-vec", ViewID: "main", Revision: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origX := s.frames[s.cursor].board.Nodes[1].X
+	origY := s.frames[s.cursor].board.Nodes[1].Y
+	dragRaw, _ := json.Marshal(gp.CanvasDragPayload{HitID: "check", SceneVersion: 2, StartX: 100, StartY: 100, X: 150, Y: 140})
+	dragRes, err := s.Event(t.Context(), gp.EventRequest{
+		SessionID: "doc-vec", ViewID: "main", NodeID: "board", Type: "canvas.dragEnd",
+		Payload: dragRaw, ViewVersion: view2.ViewVersion, BaseRevision: 0,
+	})
+	if err != nil || dragRes.Revision != 1 {
+		t.Fatalf("canvas.dragEnd failed: res=%+v err=%v", dragRes, err)
+	}
+	if s.frames[s.cursor].board.Nodes[1].X != origX+50 || s.frames[s.cursor].board.Nodes[1].Y != origY+40 {
+		t.Fatalf("unexpected moved position: got (%d,%d) want (%d,%d)",
+			s.frames[s.cursor].board.Nodes[1].X, s.frames[s.cursor].board.Nodes[1].Y, origX+50, origY+40)
+	}
+}

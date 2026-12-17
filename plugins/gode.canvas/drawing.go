@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -164,8 +165,9 @@ type frame struct {
 }
 
 type drawingView struct {
-	selected string
-	version  uint64
+	selected     string
+	version      uint64
+	sceneVersion uint64
 }
 
 type drawing struct {
@@ -306,6 +308,23 @@ func (s *drawing) Event(ctx context.Context, r gp.EventRequest) (gp.EventResult,
 		}
 		v.selected = payload.ID
 		v.version++
+		v.sceneVersion++
+		return result("view"), nil
+	}
+	if r.Type == "canvas.click" && r.NodeID == "board" && s.req.Renderer == "native" {
+		var payload gp.CanvasClickPayload
+		if json.Unmarshal(r.Payload, &payload) != nil {
+			return gp.EventResult{}, problem("无效的画布点击数据")
+		}
+		if payload.SceneVersion != v.sceneVersion {
+			return gp.EventResult{}, &gp.RPCError{Code: gp.CodeStale, Message: "画布场景已过期"}
+		}
+		if payload.HitID == "" || current.find(payload.HitID) < 0 || v.selected == payload.HitID {
+			return result("none"), nil
+		}
+		v.selected = payload.HitID
+		v.version++
+		v.sceneVersion++
 		return result("view"), nil
 	}
 	if s.req.Mode != "edit" {
@@ -342,6 +361,12 @@ func (s *drawing) Event(ctx context.Context, r gp.EventRequest) (gp.EventResult,
 			return gp.EventResult{}, err
 		}
 		if board.Title == current.Title && slices.Equal(board.Nodes, current.Nodes) && slices.Equal(board.Edges, current.Edges) {
+			if r.Type == "canvas.dragEnd" && op.ID != "" && v.selected != op.ID {
+				v.selected = op.ID
+				v.version++
+				v.sceneVersion++
+				return result("view"), nil
+			}
 			return result("none"), nil
 		}
 		raw, err := json.MarshalIndent(board, "", "  ")
@@ -360,11 +385,185 @@ func (s *drawing) Event(ctx context.Context, r gp.EventRequest) (gp.EventResult,
 		s.cursor = len(s.frames) - 1
 		if op.Op == "add" {
 			v.selected = board.Nodes[len(board.Nodes)-1].ID
+		} else if r.Type == "canvas.dragEnd" && op.ID != "" {
+			v.selected = op.ID
 		}
 	}
 	s.revision++
 	for _, view := range s.views {
 		view.version++
+		view.sceneVersion++
 	}
 	return result("view"), nil
+}
+
+const (
+	canvasNodeW = 164
+	canvasNodeH = 56
+)
+
+func (s *drawing) hasCanvasCap() bool {
+	return s.req.Renderer == "native" && slices.Contains(s.req.EffectiveRenderCapabilities(), gp.CapabilityCanvas)
+}
+
+func (s *drawing) Canvas(ctx context.Context, req gp.CanvasRequest) (gp.CanvasScene, error) {
+	if ctx.Err() != nil {
+		return gp.CanvasScene{}, ctx.Err()
+	}
+	v := s.views[req.ViewID]
+	if v == nil || req.SessionID != s.req.SessionID || req.Revision != s.revision || req.ViewVersion != v.version || req.SceneVersion != v.sceneVersion {
+		return gp.CanvasScene{}, &gp.RPCError{Code: gp.CodeStale, Message: "画布场景已过期"}
+	}
+	d := s.frames[s.cursor].board
+	b := gp.NewCanvasBuilder()
+	nodePos := make(map[string]node, len(d.Nodes))
+	for _, n := range d.Nodes {
+		nodePos[n.ID] = n
+	}
+
+	// Draw directed edges first so nodes sit cleanly on top.
+	for _, e := range d.Edges {
+		from, ok1 := nodePos[e.From]
+		to, ok2 := nodePos[e.To]
+		if !ok1 || !ok2 {
+			continue
+		}
+		x0, y0, x1, y1, ok := clipEdgeEndpoints(from, to)
+		if !ok {
+			continue
+		}
+		b.Line(x0, y0, x1, y1, "theme:textMuted", 1.75, false, true)
+		if e.Label != "" {
+			const edgeLabelW = 140
+			mx, my := (x0+x1)/2-edgeLabelW/2, (y0+y1)/2-14
+			b.Text(mx, my, e.Label, 11, edgeLabelW, false, "center", "theme:textMuted")
+		}
+	}
+
+	draggable := s.req.Mode == "edit"
+	cursor := "pointer"
+	if draggable {
+		cursor = "move"
+	}
+	for _, n := range d.Nodes {
+		x, y := float32(n.X), float32(n.Y)
+		selected := n.ID == v.selected
+		fill := "theme:surface"
+		stroke := "theme:border"
+		sw := float32(1.5)
+		if selected {
+			fill = "theme:selection"
+			stroke = "theme:accent"
+			sw = 2.5
+		}
+		switch n.Kind {
+		case "start":
+			if !selected {
+				stroke = "theme:success"
+			}
+			b.Rect(x, y, canvasNodeW, canvasNodeH, 24, fill, stroke, sw, false)
+		case "end":
+			if !selected {
+				stroke = "theme:accent"
+			}
+			b.Rect(x, y, canvasNodeW, canvasNodeH, 24, fill, stroke, sw, false)
+		case "decision":
+			if !selected {
+				stroke = "theme:warning"
+			}
+			cx, cy := x+canvasNodeW/2, y+canvasNodeH/2
+			b.Path([]gp.PathSeg{
+				{Op: "M", Args: []float32{cx, y - 4}},
+				{Op: "L", Args: []float32{x + canvasNodeW + 4, cy}},
+				{Op: "L", Args: []float32{cx, y + canvasNodeH + 4}},
+				{Op: "L", Args: []float32{x - 4, cy}},
+				{Op: "Z"},
+			}, fill, stroke, sw)
+		case "note":
+			b.Rect(x, y, canvasNodeW, canvasNodeH, 6, fill, stroke, sw, true)
+		default:
+			b.Rect(x, y, canvasNodeW, canvasNodeH, 8, fill, stroke, sw, false)
+		}
+		b.ClipPush(x+6, y+4, canvasNodeW-12, canvasNodeH-8, 4)
+		b.Text(x+8, y+18, n.Label, 12.5, canvasNodeW-16, selected, "center", "theme:text")
+		b.ClipPop()
+		tip := truncateUTF8Bytes(fmt.Sprintf("%s (%s)", n.Label, n.Kind), 256)
+		b.HitBox(n.ID, x, y, canvasNodeW, canvasNodeH, cursor, "theme:accent", tip, draggable)
+	}
+
+	ops, hits := b.Build()
+	return gp.CanvasScene{
+		SessionID:    req.SessionID,
+		ViewID:       req.ViewID,
+		NodeID:       req.NodeID,
+		Revision:     req.Revision,
+		ViewVersion:  req.ViewVersion,
+		SceneVersion: req.SceneVersion,
+		Ops:          ops,
+		HitRegions:   hits,
+	}, nil
+}
+
+// clipEdgeEndpoints intersects the center-to-center ray with both source and
+// target shape boundaries so arrowheads land directly on the node perimeter (M7).
+func clipEdgeEndpoints(from, to node) (x0, y0, x1, y1 float32, ok bool) {
+	cx0, cy0 := float32(from.X)+canvasNodeW/2, float32(from.Y)+canvasNodeH/2
+	cx1, cy1 := float32(to.X)+canvasNodeW/2, float32(to.Y)+canvasNodeH/2
+	dx, dy := cx1-cx0, cy1-cy0
+	if dx == 0 && dy == 0 {
+		return 0, 0, 0, 0, false
+	}
+	tStart := rayExitDistance(from.Kind, dx, dy)
+	tEnd := rayExitDistance(to.Kind, -dx, -dy)
+	dist := float32(math.Hypot(float64(dx), float64(dy)))
+	if tStart+tEnd >= dist-4 {
+		return cx0, cy0, cx1, cy1, true
+	}
+	ux, uy := dx/dist, dy/dist
+	return cx0 + ux*tStart, cy0 + uy*tStart, cx1 - ux*tEnd, cy1 - uy*tEnd, true
+}
+
+func rayExitDistance(kind string, dx, dy float32) float32 {
+	hw := float32(canvasNodeW)/2 + 2
+	hh := float32(canvasNodeH)/2 + 2
+	adx := float32(math.Abs(float64(dx)))
+	ady := float32(math.Abs(float64(dy)))
+	dist := float32(math.Hypot(float64(adx), float64(ady)))
+	if dist == 0 {
+		return 0
+	}
+	if kind == "decision" {
+		// Diamond boundary: |x|/(hw+4) + |y|/(hh+4) = 1
+		dw, dh := hw+4, hh+4
+		denom := adx/dw + ady/dh
+		if denom <= 0 {
+			return 0
+		}
+		return dist / denom
+	}
+	// Axis-aligned box boundary: max(|x|/hw, |y|/hh) = 1
+	scale := max(adx/hw, ady/hh)
+	if scale <= 0 {
+		return 0
+	}
+	return dist / scale
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	const ell = "…"
+	limit := maxBytes - len(ell)
+	if limit <= 0 {
+		return ""
+	}
+	n := 0
+	for i := range s {
+		if i > limit {
+			break
+		}
+		n = i
+	}
+	return s[:n] + ell
 }

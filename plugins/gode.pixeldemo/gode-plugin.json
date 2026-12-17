@@ -1,0 +1,37 @@
+{
+  "id": "gode.pixeldemo",
+  "name": "Pixel Lab (ui.bitmap/1 Demo)",
+  "version": "0.1.0",
+  "publisher": "banmashushu",
+  "description": "使用纯 Go image.RGBA 通过 ui.bitmap/1 原生像素渲染交互式分形图，无需 WebView。",
+  "category": "productivity",
+  "tags": ["bitmap", "fractal", "pixel", "demo"],
+  "homepage": "https://github.com/banmashushu/gode-plugins",
+  "engines": {"gode": ">=0.7.20", "protocol": 1},
+  "runtime": {
+    "kind": "stdio-rpc",
+    "entry": {
+      "darwin-arm64": "bin/gode-plugin-pixeldemo-darwin-arm64",
+      "darwin-amd64": "bin/gode-plugin-pixeldemo-darwin-amd64",
+      "linux-amd64": "bin/gode-plugin-pixeldemo-linux-amd64",
+      "linux-arm64": "bin/gode-plugin-pixeldemo-linux-arm64",
+      "windows-amd64": "bin/gode-plugin-pixeldemo-windows-amd64.exe"
+    }
+  },
+  "permissions": [],
+  "contributes": {
+    "panels": [
+      {
+        "id": "fractal",
+        "title": "分形实验室",
+        "location": "tab",
+        "renderers": [
+          {"kind": "native", "requires": ["ui.bitmap/1"]}
+        ]
+      }
+    ],
+    "commands": [
+      {"id": "pixeldemo.open", "title": "打开分形像素实验室"}
+    ]
+  }
+}
