@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-17T07:38:51Z",
+  "generatedAt": "2026-12-17T09:19:53Z",
   "plugins": [
     {
       "id": "gode.atlassian",
@@ -424,8 +424,72 @@
       ],
       "summary": "使用 Gode 原生网格编辑 CSV、TSV 和多工作表 XLSX。支持单元格、公式、矩形粘贴和撤销。",
       "homepage": "https://github.com/banmashushu/gode-plugins",
-      "latest": "0.2.0",
+      "latest": "0.2.1",
       "versions": [
+        {
+          "version": "0.2.1",
+          "protocolVersion": 1,
+          "permissions": [
+            "document:read",
+            "document:write"
+          ],
+          "artifacts": {
+            "darwin-arm64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/spreadsheet-v0.2.1/gode-plugin-spreadsheet_0.2.1_darwin-arm64.tar.gz",
+              "sha256": "0bcfbfb3de11b1753b2fe15568329f79fc39b8bb2e6c3ff1346850b54a3663d9",
+              "size": 3788149
+            },
+            "darwin-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/spreadsheet-v0.2.1/gode-plugin-spreadsheet_0.2.1_darwin-amd64.tar.gz",
+              "sha256": "61f580921e5c011400982695cc756f2d0ce03e5f6522d95779f872fb19b1e5a4",
+              "size": 4026901
+            },
+            "linux-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/spreadsheet-v0.2.1/gode-plugin-spreadsheet_0.2.1_linux-amd64.tar.gz",
+              "sha256": "91fc2cf490e6b04101d1de50205b476d590aa0f1f48f81dc4b32f1098303835f",
+              "size": 3970777
+            },
+            "linux-arm64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/spreadsheet-v0.2.1/gode-plugin-spreadsheet_0.2.1_linux-arm64.tar.gz",
+              "sha256": "407bdc2483c572e4b32b0588b16bccfbfe2f5c2e056ace9b780ea36756fca396",
+              "size": 3651031
+            },
+            "windows-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/spreadsheet-v0.2.1/gode-plugin-spreadsheet_0.2.1_windows-amd64.zip",
+              "sha256": "7710c09c11280c65b3097ca24b0e913c02c387bfc56bf693342075736f4b4a17",
+              "size": 4052628
+            }
+          },
+          "capabilityProfile": {
+            "providers": [
+              {
+                "point": "editor",
+                "id": "delimited",
+                "alternatives": [
+                  [
+                    "editor/1",
+                    "surface/1",
+                    "ui.grid/1",
+                    "ui.native/1"
+                  ]
+                ]
+              },
+              {
+                "point": "editor",
+                "id": "workbook",
+                "alternatives": [
+                  [
+                    "editor/1",
+                    "surface/1",
+                    "ui.grid/1",
+                    "ui.native/1"
+                  ]
+                ]
+              }
+            ]
+          },
+          "minGodeVersion": ">=0.7.16"
+        },
         {
           "version": "0.2.0",
           "protocolVersion": 1,
