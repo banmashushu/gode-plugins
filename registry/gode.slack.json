@@ -12,8 +12,64 @@
   ],
   "summary": "纯原生 Gode Slack 插件：支持频道/私信/Thread 浏览与回复、手动排序与置顶、隐藏不关注的会话与系统提示、异步加载进度条、一键将讨论发给 AI 排查，并暴露 6 个 Slack MCP 工具。",
   "homepage": "https://github.com/banmashushu/gode-plugins",
-  "latest": "0.1.5",
+  "latest": "0.1.6",
   "versions": [
+    {
+      "version": "0.1.6",
+      "protocolVersion": 1,
+      "permissions": [
+        "network:https://slack.com",
+        "network:https://*.slack.com",
+        "secrets:read-write",
+        "workspace:read",
+        "ai:invoke",
+        "mcp:register"
+      ],
+      "artifacts": {
+        "darwin-arm64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.6/gode-plugin-slack_0.1.6_darwin-arm64.tar.gz",
+          "sha256": "5711015bd8fb0e466ec6bc5263f119fad86f1be978f671bb4ef14f1c0047adc6",
+          "size": 2922990
+        },
+        "darwin-amd64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.6/gode-plugin-slack_0.1.6_darwin-amd64.tar.gz",
+          "sha256": "ddb215c5d3ceb6ce4b8e7050a02926117dedb4da6d8fbc11414f0dd9a794fade",
+          "size": 3132314
+        },
+        "linux-amd64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.6/gode-plugin-slack_0.1.6_linux-amd64.tar.gz",
+          "sha256": "d5f3fc9856fc1f42a40bec6bd4cdcac697494615c07f63e8053cb3f44cf8ff73",
+          "size": 3091480
+        },
+        "linux-arm64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.6/gode-plugin-slack_0.1.6_linux-arm64.tar.gz",
+          "sha256": "3dada5d2657787ce258b6f2c53b4d84408469d907d3b6926a5837e40238a1967",
+          "size": 2820000
+        },
+        "windows-amd64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.6/gode-plugin-slack_0.1.6_windows-amd64.zip",
+          "sha256": "f10471762529adb7ccdc00b5d1d374e8629025271ba564f9fabdd6d925340b04",
+          "size": 3149254
+        }
+      },
+      "capabilityProfile": {
+        "providers": [
+          {
+            "point": "panel",
+            "id": "slack_workspace",
+            "alternatives": [
+              [
+                "panel/1",
+                "surface/1",
+                "ui.native/1"
+              ]
+            ]
+          }
+        ],
+        "legacy": true
+      },
+      "minGodeVersion": ">=0.7.20"
+    },
     {
       "version": "0.1.5",
       "protocolVersion": 1,
