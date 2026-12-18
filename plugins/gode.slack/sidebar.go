@@ -67,7 +67,7 @@ func (p *SlackPlugin) QueryView(ctx context.Context, params godeplugin.ViewQuery
 				QuickAction: &godeplugin.ActionButton{
 					ID:      "slack.openWorkspace",
 					Label:   "在工作台聊天",
-					Icon:    "play",
+					Icon:    "chat",
 					Primary: true,
 					Payload: payload,
 				},
@@ -121,32 +121,18 @@ func (p *SlackPlugin) queryChannelsSidebar(ctx context.Context, res godeplugin.V
 		res.SearchPlaceholder = "筛选频道名称，或粘贴 Slack 链接…"
 	}
 
-	// Fetch raw/cached page without filtering out hidden yet so "hidden" filter works smoothly.
-	var rawPage ChannelPage
-	var err error
-	if cursor == "" && !refresh {
-		if cached, ok := p.cache.GetChannels(types); ok {
-			rawPage = cached
+	// Fetch raw/cached page (with singleflight deduplication) without filtering out hidden
+	// yet so "hidden" filter works smoothly and concurrent panel opens reuse the same fetch.
+	rawPage, err := p.cachedRawListChannels(ctx, types, cursor, 30, refresh)
+	if err != nil {
+		res.Problem = err.Error()
+		res.EmptyState = &godeplugin.EmptyState{
+			Title:       "无法读取 Slack 会话",
+			Description: err.Error(),
+			ActionID:    "slack.openWorkspace",
+			ActionLabel: "打开 Slack 工作台",
 		}
-	}
-	if len(rawPage.Channels) == 0 && (cursor != "" || refresh || err == nil) {
-		if _, ok := p.cache.GetChannels(types); !ok || cursor != "" || refresh {
-			b := p.getBackend()
-			rawPage, err = b.ListChannels(ctx, types, cursor, 30)
-			if err != nil {
-				res.Problem = err.Error()
-				res.EmptyState = &godeplugin.EmptyState{
-					Title:       "无法读取 Slack 会话",
-					Description: err.Error(),
-					ActionID:    "slack.openWorkspace",
-					ActionLabel: "打开 Slack 工作台",
-				}
-				return res, nil
-			}
-			if cursor == "" {
-				p.cache.PutChannels(types, rawPage)
-			}
-		}
+		return res, nil
 	}
 
 	page := p.organizeChannels(rawPage, filterID, filterID == "hidden")
@@ -155,14 +141,14 @@ func (p *SlackPlugin) queryChannelsSidebar(ctx context.Context, res godeplugin.V
 		items = append(items, godeplugin.ViewItem{
 			ID:        "action:open_workspace",
 			Title:     "打开原生 Slack 工作台",
-			Subtitle:  "双栏原生聊天 · 排序/隐藏会话 · Thread · 发消息",
+			Subtitle:  "点击右侧按钮进入双栏聊天 · 排序/隐藏 · Thread",
 			Badge:     "工作台",
 			BadgeTone: "accent",
-			Icon:      "chat",
+			Icon:      "globe",
 			QuickAction: &godeplugin.ActionButton{
 				ID:      "slack.openWorkspace",
 				Label:   "打开工作台",
-				Icon:    "play",
+				Icon:    "chat",
 				Primary: true,
 			},
 		})
@@ -178,8 +164,8 @@ func (p *SlackPlugin) queryChannelsSidebar(ctx context.Context, res godeplugin.V
 			sub = ch.Purpose
 		}
 		if sub == "" {
-			if ch.Kind == "im" {
-				sub = "点击右侧 ▶ 进入聊天 · 右键可排序/隐藏"
+			if ch.Kind == "im" || ch.Kind == "mpim" {
+				sub = "点右侧按钮进入聊天 · 右键排序/隐藏"
 			} else {
 				sub = ch.ID
 			}
@@ -221,7 +207,7 @@ func (p *SlackPlugin) queryChannelsSidebar(ctx context.Context, res godeplugin.V
 			quick = &godeplugin.ActionButton{
 				ID:      "slack.openWorkspace",
 				Label:   "直接进入聊天",
-				Icon:    "play",
+				Icon:    "chat",
 				Primary: true,
 				Payload: ch.ID,
 			}
@@ -326,7 +312,7 @@ func (p *SlackPlugin) querySearchSidebar(ctx context.Context, res godeplugin.Vie
 			QuickAction: &godeplugin.ActionButton{
 				ID:      "slack.openWorkspace",
 				Label:   "在工作台定位",
-				Icon:    "play",
+				Icon:    "chat",
 				Primary: true,
 				Payload: payload,
 			},
@@ -350,8 +336,10 @@ func channelIcon(kind string) string {
 	switch kind {
 	case "private":
 		return "pin"
-	case "im", "mpim":
-		return "chat"
+	case "im":
+		return "history"
+	case "mpim":
+		return "book"
 	default:
 		return "folder"
 	}

@@ -198,3 +198,43 @@ func TestClaudeRelayStatsDoesNotBlockOnInFlightIO(t *testing.T) {
 		t.Fatal("Stats() blocked on b.mu while an I/O turn was in flight")
 	}
 }
+
+func TestClaudeRelayAutoRestartsAfterProcessExit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell helper test runs on Unix")
+	}
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "fake-claude-oneshot")
+	// Script serves exactly ONE turn and then exits (simulating idle subprocess exit).
+	script := `#!/bin/sh
+if IFS= read -r line; then
+  printf '%s\n' '{"type":"system","subtype":"init","tools":["mcp__claude_ai_Slack__slack_list_user_channels"]}'
+  printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","content":[{"type":"text","text":"{\"result\":\"### #general\\n- **ID:** C01\\n- **Type:** Public Channel\\n\"}"}]}]}}'
+  printf '%s\n' '{"type":"result","is_error":false,"result":"OK","total_cost_usd":0.002}'
+fi
+exit 0
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+
+	b := NewClaudeRelayBackend(fakeBin, "haiku")
+	b.initWait = 0
+	defer b.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Turn 1 succeeds and process exits right after.
+	p1, err := b.ListChannels(ctx, "public_channel", "", 5)
+	if err != nil || len(p1.Channels) != 1 {
+		t.Fatalf("turn 1 failed: %+v err=%v", p1, err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	// Turn 2 hits dead process -> must transparently restart and succeed!
+	p2, err := b.ListChannels(ctx, "public_channel", "", 5)
+	if err != nil || len(p2.Channels) != 1 {
+		t.Fatalf("turn 2 failed to auto-restart after process exit: %+v err=%v", p2, err)
+	}
+}

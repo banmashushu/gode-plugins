@@ -14,7 +14,7 @@ import (
 	"github.com/banmashushu/gode-plugins/pkg/godeplugin"
 )
 
-const pluginVersion = "0.1.6"
+const pluginVersion = "0.1.7"
 
 // SlackPlugin implements godeplugin.Handler, godeplugin.EventHandler, and
 // godeplugin.Provider for Slack.
@@ -44,6 +44,45 @@ type SlackPlugin struct {
 	workspaceTarget   string
 	workspaceThreadTS string
 	workspaceSessions map[string]*slackWorkspaceSession
+
+	sfMu    sync.Mutex
+	sfCalls map[string]*sfCall
+}
+
+type sfCall struct {
+	done chan struct{}
+	val  any
+	err  error
+}
+
+func (p *SlackPlugin) doSingleflight(ctx context.Context, key string, fn func(context.Context) (any, error)) (any, error) {
+	p.sfMu.Lock()
+	if p.sfCalls == nil {
+		p.sfCalls = map[string]*sfCall{}
+	}
+	if existing, ok := p.sfCalls[key]; ok {
+		p.sfMu.Unlock()
+		select {
+		case <-existing.done:
+			return existing.val, existing.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	c := &sfCall{done: make(chan struct{})}
+	p.sfCalls[key] = c
+	p.sfMu.Unlock()
+
+	val, err := fn(ctx)
+	c.val, c.err = val, err
+	close(c.done)
+
+	p.sfMu.Lock()
+	if p.sfCalls[key] == c {
+		delete(p.sfCalls, key)
+	}
+	p.sfMu.Unlock()
+	return val, err
 }
 
 func NewSlackPlugin() *SlackPlugin {
@@ -262,6 +301,10 @@ func (p *SlackPlugin) markRecent(channelID string) {
 }
 
 func (p *SlackPlugin) togglePin(channelID string) bool {
+	return p.togglePinWithRefresh(channelID, true)
+}
+
+func (p *SlackPlugin) togglePinWithRefresh(channelID string, refreshViews bool) bool {
 	norm := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(channelID), "#"))
 	if norm == "" {
 		return false
@@ -281,13 +324,17 @@ func (p *SlackPlugin) togglePin(channelID string) bool {
 
 	p.persistHostState(godeplugin.HostPersistStateParams{
 		Config:       map[string]string{"pinnedChannels": serialized},
-		RefreshLocal: true,
-		RefreshViews: true,
+		RefreshLocal: refreshViews,
+		RefreshViews: refreshViews,
 	})
 	return nowPinned
 }
 
 func (p *SlackPlugin) setChannelHidden(channelID string, hide bool) bool {
+	return p.setChannelHiddenWithRefresh(channelID, hide, true)
+}
+
+func (p *SlackPlugin) setChannelHiddenWithRefresh(channelID string, hide bool, refreshViews bool) bool {
 	norm := strings.ToLower(strings.TrimSpace(channelID))
 	if norm == "" {
 		return false
@@ -306,8 +353,8 @@ func (p *SlackPlugin) setChannelHidden(channelID string, hide bool) bool {
 
 	p.persistHostState(godeplugin.HostPersistStateParams{
 		Config:       map[string]string{"hiddenChannels": serialized},
-		RefreshLocal: true,
-		RefreshViews: true,
+		RefreshLocal: refreshViews,
+		RefreshViews: refreshViews,
 	})
 	return hide
 }
@@ -315,6 +362,10 @@ func (p *SlackPlugin) setChannelHidden(channelID string, hide bool) bool {
 // moveChannelOrder shifts channelID up (delta < 0) or down (delta > 0) within the
 // current visible channel list and persists the manual order.
 func (p *SlackPlugin) moveChannelOrder(channelID string, visible []Channel, delta int) bool {
+	return p.moveChannelOrderWithRefresh(channelID, visible, delta, true)
+}
+
+func (p *SlackPlugin) moveChannelOrderWithRefresh(channelID string, visible []Channel, delta int, refreshViews bool) bool {
 	target := strings.TrimSpace(channelID)
 	if target == "" || delta == 0 || len(visible) < 2 {
 		return false
@@ -355,8 +406,8 @@ func (p *SlackPlugin) moveChannelOrder(channelID string, visible []Channel, delt
 
 	p.persistHostState(godeplugin.HostPersistStateParams{
 		Config:       map[string]string{"channelOrder": serialized},
-		RefreshLocal: true,
-		RefreshViews: true,
+		RefreshLocal: refreshViews,
+		RefreshViews: refreshViews,
 	})
 	return true
 }
@@ -521,8 +572,9 @@ func (p *SlackPlugin) TestConnection(ctx context.Context) (godeplugin.TestConnec
 	}, nil
 }
 
-// cachedListChannels returns channels sorted and filtered according to sortMode & showHidden.
-func (p *SlackPlugin) cachedListChannels(ctx context.Context, types, cursor string, limit int, refresh bool) (ChannelPage, error) {
+// cachedRawListChannels fetches raw channels (including hidden ones so callers can
+// apply any filter mode), using cache + in-flight singleflight deduplication.
+func (p *SlackPlugin) cachedRawListChannels(ctx context.Context, types, cursor string, limit int, refresh bool) (ChannelPage, error) {
 	b := p.getBackend()
 	if b == nil || !b.Configured() {
 		return ChannelPage{}, fmt.Errorf("Slack 未配置")
@@ -530,8 +582,23 @@ func (p *SlackPlugin) cachedListChannels(ctx context.Context, types, cursor stri
 	cacheKey := types
 	if cursor == "" && !refresh {
 		if page, ok := p.cache.GetChannels(cacheKey); ok {
-			return p.organizeChannels(page, "default", false), nil
+			return page, nil
 		}
+		v, err := p.doSingleflight(ctx, "ch:"+cacheKey, func(sfCtx context.Context) (any, error) {
+			if page, ok := p.cache.GetChannels(cacheKey); ok {
+				return page, nil
+			}
+			page, err := b.ListChannels(sfCtx, types, "", limit)
+			if err != nil {
+				return ChannelPage{}, err
+			}
+			p.cache.PutChannels(cacheKey, page)
+			return page, nil
+		})
+		if err != nil {
+			return ChannelPage{}, err
+		}
+		return v.(ChannelPage), nil
 	}
 	page, err := b.ListChannels(ctx, types, cursor, limit)
 	if err != nil {
@@ -539,6 +606,15 @@ func (p *SlackPlugin) cachedListChannels(ctx context.Context, types, cursor stri
 	}
 	if cursor == "" {
 		p.cache.PutChannels(cacheKey, page)
+	}
+	return page, nil
+}
+
+// cachedListChannels returns channels sorted and filtered according to default ordering.
+func (p *SlackPlugin) cachedListChannels(ctx context.Context, types, cursor string, limit int, refresh bool) (ChannelPage, error) {
+	page, err := p.cachedRawListChannels(ctx, types, cursor, limit, refresh)
+	if err != nil {
+		return ChannelPage{}, err
 	}
 	return p.organizeChannels(page, "default", false), nil
 }
@@ -623,14 +699,8 @@ func (p *SlackPlugin) organizeChannels(page ChannelPage, filterMode string, incl
 		if hasRA && hasRB && ra != rb {
 			return ra < rb
 		}
-		if a.LastTS != b.LastTS {
-			if a.LastTS == "" {
-				return false
-			}
-			if b.LastTS == "" {
-				return true
-			}
-			return a.LastTS > b.LastTS
+		if cmp := compareSlackTS(a.LastTS, b.LastTS); cmp != 0 {
+			return cmp > 0
 		}
 		if (a.Kind == "im" || a.Kind == "mpim") && (b.Kind == "im" || b.Kind == "mpim") && a.Kind != b.Kind {
 			return a.Kind == "im"
@@ -651,6 +721,21 @@ func (p *SlackPlugin) cachedReadChannel(ctx context.Context, channelID, cursor s
 		if page, ok := p.cache.GetMessages(channelID); ok {
 			return page, nil
 		}
+		v, err := p.doSingleflight(ctx, "msg:"+strings.ToLower(channelID), func(sfCtx context.Context) (any, error) {
+			if page, ok := p.cache.GetMessages(channelID); ok {
+				return page, nil
+			}
+			page, err := b.ReadChannel(sfCtx, channelID, "", limit)
+			if err != nil {
+				return MessagePage{}, err
+			}
+			p.cache.PutMessages(channelID, page)
+			return page, nil
+		})
+		if err != nil {
+			return MessagePage{}, err
+		}
+		return v.(MessagePage), nil
 	}
 	page, err := b.ReadChannel(ctx, channelID, cursor, limit)
 	if err != nil {
@@ -671,6 +756,21 @@ func (p *SlackPlugin) cachedReadThread(ctx context.Context, channelID, threadTS,
 		if page, ok := p.cache.GetThread(channelID, threadTS); ok {
 			return page, nil
 		}
+		v, err := p.doSingleflight(ctx, "thr:"+strings.ToLower(channelID)+":"+threadTS, func(sfCtx context.Context) (any, error) {
+			if page, ok := p.cache.GetThread(channelID, threadTS); ok {
+				return page, nil
+			}
+			page, err := b.ReadThread(sfCtx, channelID, threadTS, "", limit)
+			if err != nil {
+				return MessagePage{}, err
+			}
+			p.cache.PutThread(channelID, threadTS, page)
+			return page, nil
+		})
+		if err != nil {
+			return MessagePage{}, err
+		}
+		return v.(MessagePage), nil
 	}
 	page, err := b.ReadThread(ctx, channelID, threadTS, cursor, limit)
 	if err != nil {
@@ -691,6 +791,22 @@ func (p *SlackPlugin) cachedSearch(ctx context.Context, query string, limit int,
 		if page, ok := p.cache.GetSearch(query); ok {
 			return page, nil
 		}
+		key := "search:" + strings.ToLower(strings.TrimSpace(query))
+		v, err := p.doSingleflight(ctx, key, func(sfCtx context.Context) (any, error) {
+			if page, ok := p.cache.GetSearch(query); ok {
+				return page, nil
+			}
+			page, err := b.SearchMessages(sfCtx, query, limit)
+			if err != nil {
+				return SearchPage{}, err
+			}
+			p.cache.PutSearch(query, page)
+			return page, nil
+		})
+		if err != nil {
+			return SearchPage{}, err
+		}
+		return v.(SearchPage), nil
 	}
 	page, err := b.SearchMessages(ctx, query, limit)
 	if err != nil {

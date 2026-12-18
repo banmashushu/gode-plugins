@@ -35,7 +35,7 @@ func (p *SlackPlugin) ExecuteAction(ctx context.Context, params godeplugin.Actio
 
 	case "slack.refreshCache":
 		p.cache.Clear()
-		p.invalidateWorkspaceSessions()
+		p.refreshWorkspaceSessions(ctx)
 		return godeplugin.ActionExecuteResult{
 			RefreshView:     true,
 			RefreshDocument: true,
@@ -48,7 +48,7 @@ func (p *SlackPlugin) ExecuteAction(ctx context.Context, params godeplugin.Actio
 		if key == "" {
 			return godeplugin.ActionExecuteResult{Toast: "未指定频道", ToastTone: "warn"}, nil
 		}
-		pinned := p.togglePin(key)
+		pinned := p.togglePinWithRefresh(key, false)
 		msg := "已取消置顶"
 		if pinned {
 			msg = "已置顶到常用列表顶部"
@@ -77,13 +77,13 @@ func (p *SlackPlugin) ExecuteAction(ctx context.Context, params godeplugin.Actio
 		page, ok := p.cache.GetChannels(types)
 		if !ok {
 			var err error
-			page, err = p.cachedListChannels(ctx, types, "", 30, false)
+			page, err = p.cachedRawListChannels(ctx, types, "", 30, false)
 			if err != nil {
 				return godeplugin.ActionExecuteResult{Toast: "排序失败: " + err.Error(), ToastTone: "error"}, nil
 			}
 		}
 		org := p.organizeChannels(page, "default", false)
-		if !p.moveChannelOrder(chID, org.Channels, delta) {
+		if !p.moveChannelOrderWithRefresh(chID, org.Channels, delta, false) {
 			return godeplugin.ActionExecuteResult{Toast: "已到达列表边界", ToastTone: "info"}, nil
 		}
 		p.invalidateWorkspaceSessions()
@@ -103,7 +103,7 @@ func (p *SlackPlugin) ExecuteAction(ctx context.Context, params godeplugin.Actio
 		if chID == "" {
 			return godeplugin.ActionExecuteResult{Toast: "未指定要隐藏的会话", ToastTone: "warn"}, nil
 		}
-		p.setChannelHidden(chID, true)
+		p.setChannelHiddenWithRefresh(chID, true, false)
 		p.closeChannelInWorkspaces(chID)
 		return godeplugin.ActionExecuteResult{
 			RefreshView: true,
@@ -116,7 +116,7 @@ func (p *SlackPlugin) ExecuteAction(ctx context.Context, params godeplugin.Actio
 		if chID == "" {
 			return godeplugin.ActionExecuteResult{Toast: "未指定要恢复的会话", ToastTone: "warn"}, nil
 		}
-		p.setChannelHidden(chID, false)
+		p.setChannelHiddenWithRefresh(chID, false, false)
 		p.invalidateWorkspaceSessions()
 		return godeplugin.ActionExecuteResult{
 			RefreshView: true,

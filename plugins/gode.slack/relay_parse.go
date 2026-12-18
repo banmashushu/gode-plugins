@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 var (
@@ -684,7 +685,7 @@ func channelsFromRecentDMSearch(hits []SearchHit) ChannelPage {
 
 		preview := truncateRunes(strings.ReplaceAll(h.Text, "\n", " "), 44)
 		topic := preview
-		if h.TimeText != "" && preview != "" {
+		if h.TimeText != "" {
 			shortTime := h.TimeText
 			if parts := strings.Fields(h.TimeText); len(parts) >= 2 {
 				shortTime = parts[0] + " " + truncateRunes(parts[1], 5)
@@ -692,7 +693,11 @@ func channelsFromRecentDMSearch(hits []SearchHit) ChannelPage {
 					shortTime = parts[0] + " " + parts[1][:5]
 				}
 			}
-			topic = shortTime + " · " + preview
+			if preview != "" {
+				topic = shortTime + " · " + preview
+			} else {
+				topic = shortTime + " · [通知/附件]"
+			}
 		}
 		channels = append(channels, Channel{
 			ID:     h.ChannelID,
@@ -738,11 +743,99 @@ func formatChannelDisplay(ch Channel) string {
 }
 
 func truncateRunes(s string, max int) string {
-	r := []rune(strings.TrimSpace(s))
+	r := []rune(strings.TrimSpace(strings.ToValidUTF8(s, "")))
 	if len(r) <= max || max <= 0 {
 		return string(r)
 	}
 	return string(r[:max]) + "…"
+}
+
+// truncateUTF8Bytes ensures s is valid UTF-8 and fits strictly within maxBytes
+// (required by Gode ui.widgets/1 byte-length validators on badge, progress, card).
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	s = strings.TrimSpace(strings.ToValidUTF8(s, ""))
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	const ellipsis = "…"
+	limit := maxBytes - len(ellipsis)
+	if limit <= 0 {
+		limit = maxBytes
+	}
+	n := 0
+	for idx := range s {
+		if idx > limit {
+			break
+		}
+		n = idx
+	}
+	if n == 0 && len(s) > 0 {
+		_, size := utf8.DecodeRuneInString(s)
+		if size <= maxBytes {
+			return s[:size]
+		}
+		return ""
+	}
+	if len(s[:n])+len(ellipsis) <= maxBytes {
+		return s[:n] + ellipsis
+	}
+	return s[:n]
+}
+
+// compareSlackTS compares two Slack timestamps (e.g. "1797567920.772919") numerically.
+// Returns -1 if a < b, 0 if equal, +1 if a > b. Empty strings sort before non-empty.
+func compareSlackTS(a, b string) int {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == b {
+		return 0
+	}
+	if a == "" {
+		return -1
+	}
+	if b == "" {
+		return 1
+	}
+	aSecStr, aFrac, _ := strings.Cut(a, ".")
+	bSecStr, bFrac, _ := strings.Cut(b, ".")
+	aSec, aErr := strconv.ParseInt(aSecStr, 10, 64)
+	bSec, bErr := strconv.ParseInt(bSecStr, 10, 64)
+	if aErr == nil && bErr == nil {
+		if aSec < bSec {
+			return -1
+		}
+		if aSec > bSec {
+			return 1
+		}
+		if aFrac < bFrac {
+			return -1
+		}
+		if aFrac > bFrac {
+			return 1
+		}
+		return 0
+	}
+	if a < b {
+		return -1
+	}
+	return 1
+}
+
+// shortChannelTime extracts a compact timestamp (e.g. "15:10" or "12-18") from
+// a DM topic preview or Slack TS so narrow 30px native list rows stay clean.
+func shortChannelTime(ch Channel) string {
+	if ch.LastTS != "" {
+		secStr, _, _ := strings.Cut(strings.TrimSpace(ch.LastTS), ".")
+		if sec, err := strconv.ParseInt(secStr, 10, 64); err == nil && sec > 0 {
+			t := time.Unix(sec, 0).Local()
+			now := time.Now().Local()
+			if t.Year() == now.Year() && t.YearDay() == now.YearDay() {
+				return t.Format("15:04")
+			}
+			return t.Format("01-02")
+		}
+	}
+	return ""
 }
 
 func buildSlackChannelURI(channelID string) string {

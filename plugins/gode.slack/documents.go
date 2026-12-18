@@ -46,19 +46,43 @@ func (p *SlackPlugin) OpenDocument(ctx context.Context, params godeplugin.Docume
 		return godeplugin.DocumentView{}, err
 	}
 	p.markRecent(channelID)
-	// Sync any open Slack workbench panel to this conversation immediately.
-	p.setWorkspaceTarget(ctx, channelID, threadTS)
+	var doc godeplugin.DocumentView
 	if kind == "thread" {
-		return p.openThreadDocument(ctx, channelID, threadTS, params.Refresh)
+		doc, err = p.openThreadDocument(ctx, channelID, threadTS, params.Refresh)
+	} else {
+		doc, err = p.openChannelDocument(ctx, channelID, params.Refresh)
 	}
-	return p.openChannelDocument(ctx, channelID, params.Refresh)
+	if err != nil {
+		return godeplugin.DocumentView{}, err
+	}
+	// Sync any open Slack workbench panel AFTER cache is populated so it hits
+	// the cache instantaneously without triggering a second duplicate backend call.
+	p.setWorkspaceTarget(ctx, channelID, threadTS)
+	return doc, nil
 }
 
 func sortMessagesChronologically(msgs []Message) []Message {
 	out := slices.Clone(msgs)
 	sort.SliceStable(out, func(i, j int) bool {
-		return out[i].TS < out[j].TS
+		return compareSlackTS(out[i].TS, out[j].TS) < 0
 	})
+	return out
+}
+
+func dedupeMessagesChronologically(msgs []Message) []Message {
+	sorted := sortMessagesChronologically(msgs)
+	out := make([]Message, 0, len(sorted))
+	seen := make(map[string]int, len(sorted))
+	for _, m := range sorted {
+		if m.TS != "" {
+			if idx, ok := seen[m.TS]; ok {
+				out[idx] = m
+				continue
+			}
+			seen[m.TS] = len(out)
+		}
+		out = append(out, m)
+	}
 	return out
 }
 

@@ -1,7 +1,7 @@
 {
   "id": "gode.slack",
   "name": "Slack",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "publisher": "banmashushu",
   "description": "纯原生 Gode Slack 插件：支持频道/私信/Thread 浏览与回复、手动排序与置顶、隐藏不关注的会话与系统提示、异步加载进度条、一键将讨论发给 AI 排查，并暴露 6 个 Slack MCP 工具。",
   "category": "collaboration",
@@ -50,7 +50,10 @@
         "location": "tab",
         "renderers": [
           {
-            "kind": "native"
+            "kind": "native",
+            "requires": [
+              "ui.widgets/1"
+            ]
           }
         ]
       }

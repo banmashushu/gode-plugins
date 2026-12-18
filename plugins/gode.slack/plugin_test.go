@@ -319,6 +319,9 @@ func TestManifestPureNativeAndNoDuplicateRenderers(t *testing.T) {
 			if r.Kind != "native" {
 				t.Fatalf("expected pure native renderer, got %q", r.Kind)
 			}
+			if !slices.Contains(r.Requires, godeplugin.CapabilityWidgets) {
+				t.Fatalf("expected panel %q native renderer to require %q", panel.ID, godeplugin.CapabilityWidgets)
+			}
 			if seen[r.Kind] {
 				t.Fatalf("panel %q has duplicate renderer kind %q", panel.ID, r.Kind)
 			}
@@ -438,5 +441,323 @@ func TestServerSurfaceOpenAndFirstViewVersionIsOne(t *testing.T) {
 	_ = inW.Close()
 	if err := <-done; err != nil {
 		t.Fatalf("server exited with error: %v", err)
+	}
+}
+
+func TestServerSurfaceFullLifecycleAllControls(t *testing.T) {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+
+	p := NewSlackPlugin()
+	srv := godeplugin.NewServer(outW, p)
+	if err := srv.RegisterSurface(slackWorkspacePanel, p, godeplugin.SurfaceOptions{
+		Panel: true, Native: true, Widgets: true,
+	}); err != nil {
+		t.Fatalf("RegisterSurface failed: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(ctx, inR)
+		_ = outW.Close()
+	}()
+
+	br := bufio.NewReader(outR)
+	invalidations := 0
+	call := func(id int, method string, params any) godeplugin.RPCMessage {
+		t.Helper()
+		rawParams, _ := json.Marshal(params)
+		idRaw, _ := json.Marshal(id)
+		if err := godeplugin.WriteMessage(inW, godeplugin.RPCMessage{
+			JSONRPC: "2.0", ID: idRaw, Method: method, Params: rawParams,
+		}); err != nil {
+			t.Fatalf("write %s: %v", method, err)
+		}
+		for {
+			msgBytes, err := godeplugin.ReadMessage(br)
+			if err != nil {
+				t.Fatalf("read %s: %v", method, err)
+			}
+			var msg godeplugin.RPCMessage
+			if err := json.Unmarshal(msgBytes, &msg); err != nil {
+				t.Fatalf("decode %s: %v", method, err)
+			}
+			if len(msg.ID) == 0 {
+				if msg.Method == godeplugin.MethodSurfaceInvalidate {
+					invalidations++
+				}
+				continue
+			}
+			if msg.Error != nil {
+				t.Fatalf("%s returned RPC error (%d): %s", method, msg.Error.Code, msg.Error.Message)
+			}
+			return msg
+		}
+	}
+
+	// Initialize without events/1 so operations run deterministically synchronously
+	// while exercising EVERY control through Server's strict validation gate.
+	call(1, godeplugin.MethodInitialize, godeplugin.InitParams{
+		ProtocolVersion: 1,
+		HostCapabilities: []string{
+			godeplugin.CapabilitySurface,
+			godeplugin.CapabilityPanel,
+			godeplugin.CapabilityNative,
+			godeplugin.CapabilityWidgets,
+			godeplugin.CapabilityProviders,
+		},
+	})
+	stub := newStubBackend()
+	p.SetBackend(stub)
+
+	caps := godeplugin.CapabilityList{godeplugin.CapabilityNative, godeplugin.CapabilityWidgets}
+	call(2, godeplugin.MethodSurfaceOpen, godeplugin.OpenRequest{
+		SessionID: "sess-full", ProviderID: slackWorkspacePanel, Mode: "panel", Renderer: "native",
+		RenderCapabilities: &caps,
+	})
+
+	view := func(reqID int) godeplugin.ViewResult {
+		t.Helper()
+		m := call(reqID, godeplugin.MethodSurfaceView, godeplugin.ViewRequest{
+			SessionID: "sess-full", ViewID: "main", Revision: 0,
+		})
+		var vr godeplugin.ViewResult
+		if err := json.Unmarshal(m.Result, &vr); err != nil {
+			t.Fatalf("decode view: %v", err)
+		}
+		return vr
+	}
+
+	ev := func(reqID int, opID string, viewVer uint64, typ, nodeID string, payload string) godeplugin.EventResult {
+		t.Helper()
+		req := godeplugin.EventRequest{
+			SessionID: "sess-full", ViewID: "main", OpID: opID,
+			BaseRevision: 0, ViewVersion: viewVer, Type: typ, NodeID: nodeID,
+		}
+		if payload != "" {
+			req.Payload = json.RawMessage(payload)
+		}
+		m := call(reqID, godeplugin.MethodSurfaceEvent, req)
+		var er godeplugin.EventResult
+		if err := json.Unmarshal(m.Result, &er); err != nil {
+			t.Fatalf("decode event: %v", err)
+		}
+		return er
+	}
+
+	v := view(3)
+	if v.ViewVersion != 1 {
+		t.Fatalf("expected ViewVersion=1, got %d", v.ViewVersion)
+	}
+
+	// 1. Composer input returns Refresh: "none" (no redundant View needed before send!)
+	er := ev(4, "op-draft", v.ViewVersion, "change", "composer_input", `{"value":"hello from rpc test"}`)
+	if er.Refresh != "none" || er.ViewVersion != v.ViewVersion {
+		t.Fatalf("expected Refresh=none and unchanged ViewVersion for composer_input, got %+v", er)
+	}
+	// Immediately send using same ViewVersion (verifies Server kept v.Root valid!)
+	er = ev(5, "op-send", v.ViewVersion, "activate", "composer_send", "")
+	if er.Refresh != "view" {
+		t.Fatalf("expected Refresh=view for composer_send, got %+v", er)
+	}
+	if len(stub.sent) != 1 || stub.sent[0].Text != "hello from rpc test" {
+		t.Fatalf("expected sent message, got %+v", stub.sent)
+	}
+	v = view(6)
+
+	// 2. Open Thread, type reply (Refresh: "none"), send reply, close Thread.
+	ev(7, "op-thr-open", v.ViewVersion, "activate", "thread_0", "")
+	v = view(8)
+	er = ev(9, "op-thr-input", v.ViewVersion, "change", "thread_input", `{"value":"thread reply text"}`)
+	if er.Refresh != "none" {
+		t.Fatalf("expected Refresh=none for thread_input, got %+v", er)
+	}
+	ev(10, "op-thr-send", v.ViewVersion, "activate", "thread_send", "")
+	v = view(11)
+	if len(stub.sent) != 2 || stub.sent[1].ThreadTS == "" {
+		t.Fatalf("expected thread reply sent, got %+v", stub.sent)
+	}
+	ev(12, "op-thr-close", v.ViewVersion, "activate", "thread_close", "")
+	v = view(13)
+
+	// 3. Switch to Search tab, press Enter in search_input -> auto-search -> pick hit.
+	ev(14, "op-tab-search", v.ViewVersion, "select", "sb_tabs", `{"id":"search"}`)
+	v = view(15)
+	er = ev(16, "op-search-enter", v.ViewVersion, "change", "search_input", `{"value":"ENG-428"}`)
+	if er.Refresh != "view" {
+		t.Fatalf("expected search_input change to trigger Refresh=view search, got %+v", er)
+	}
+	v = view(17)
+	ev(18, "op-hit-select", v.ViewVersion, "list.select", "hit_list", `{"id":"hit_0_C01"}`)
+	v = view(19)
+
+	// 4. Pin, hide, jump to hidden filter via left card button, unhide.
+	ev(20, "op-pin", v.ViewVersion, "activate", "toggle_pin", "")
+	v = view(21)
+	ev(22, "op-hide", v.ViewVersion, "activate", "hide_channel", "")
+	v = view(23)
+	ev(24, "op-show-hidden", v.ViewVersion, "activate", "show_hidden_filter", "")
+	v = view(25)
+	ev(26, "op-pick-hidden", v.ViewVersion, "list.select", "channel_list", `{"id":"ch_C01"}`)
+	v = view(27)
+	ev(28, "op-unhide", v.ViewVersion, "activate", "unhide_channel", "")
+	_ = view(29)
+
+	call(30, godeplugin.MethodShutdown, map[string]any{})
+	_ = inW.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("server exited with error: %v", err)
+	}
+	_ = invalidations
+}
+
+func TestNativeWidgetsBudgetNewestMessagesAndDedupe(t *testing.T) {
+	ctx := context.Background()
+	p := NewSlackPlugin()
+	stub := newStubBackend()
+	// Duplicate channel ID + 80 messages including huge pipe-heavy log + invalid UTF-8 + empty body.
+	stub.channels = append(stub.channels, Channel{ID: "C01", Name: "eng-platform-dup", Kind: "public"})
+	bigMsgs := make([]Message, 0, 80)
+	for i := 0; i < 80; i++ {
+		text := strings.Repeat("a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q|r|s|t|u|v|w|x|y|z\n", 5)
+		if i == 78 {
+			text = "" // attachment-only message
+		}
+		if i == 79 {
+			text = "LATEST_MESSAGE_MARKER_79_" + string([]byte{0xff, 0xfe})
+		}
+		bigMsgs = append(bigMsgs, Message{
+			TS:        "170000" + strings.Repeat("0", 4-len(string(rune('0'+i/10)))) + string(rune('0'+i/10)) + string(rune('0'+i%10)) + ".000001",
+			ChannelID: "C01",
+			Author:    "User",
+			TimeText:  "2026-12-18 15:00",
+			Text:      text,
+		})
+	}
+	// Assign clean strictly increasing TS values.
+	for i := range bigMsgs {
+		bigMsgs[i].TS = "1700000" + string(rune('1'+i/100)) + string(rune('0'+(i/10)%10)) + string(rune('0'+i%10)) + ".000001"
+	}
+	stub.messages["C01"] = bigMsgs
+	p.SetBackend(stub)
+
+	widgetCaps := godeplugin.CapabilityList{godeplugin.CapabilityNative, godeplugin.CapabilityWidgets}
+	sess, _, err := p.Open(ctx, godeplugin.OpenRequest{
+		SessionID: "s-budget", ProviderID: slackWorkspacePanel, Mode: "panel", Renderer: "native",
+		RenderCapabilities: &widgetCaps,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer sess.Close(ctx)
+
+	vr, err := sess.View(ctx, godeplugin.ViewRequest{SessionID: "s-budget", ViewID: "main"})
+	if err != nil {
+		t.Fatalf("View failed: %v", err)
+	}
+	if err := godeplugin.ValidateSurfaceViewWithCapabilities(vr, "native", widgetCaps); err != nil {
+		t.Fatalf("budget view failed validation: %v", err)
+	}
+
+	rawJSON, _ := json.Marshal(vr)
+	if !strings.Contains(string(rawJSON), "LATEST_MESSAGE_MARKER_79_") {
+		t.Fatalf("expected newest message #79 to be preserved in feed_md, not truncated off the end")
+	}
+	if !strings.Contains(string(rawJSON), "[附件或富文本消息]") {
+		t.Fatalf("expected empty attachment-only message placeholder in feed_md")
+	}
+}
+
+type slowCountingBackend struct {
+	*stubSlackBackend
+	listCalls int
+	sendErr   error
+}
+
+func (b *slowCountingBackend) ListChannels(ctx context.Context, types, cursor string, limit int) (ChannelPage, error) {
+	b.listCalls++
+	time.Sleep(40 * time.Millisecond)
+	return b.stubSlackBackend.ListChannels(ctx, types, cursor, limit)
+}
+
+func (b *slowCountingBackend) SendMessage(ctx context.Context, chID, threadTS, text string) (Message, error) {
+	if b.sendErr != nil {
+		return Message{}, b.sendErr
+	}
+	return b.stubSlackBackend.SendMessage(ctx, chID, threadTS, text)
+}
+
+func TestSingleflightAndDraftRestoreOnSendError(t *testing.T) {
+	ctx := context.Background()
+	p := NewSlackPlugin()
+	sb := &slowCountingBackend{stubSlackBackend: newStubBackend()}
+	p.SetBackend(sb)
+
+	// 5 concurrent callers requesting the same channel list must collapse to 1 backend call.
+	errs := make(chan error, 5)
+	for i := 0; i < 5; i++ {
+		go func() {
+			_, err := p.cachedRawListChannels(ctx, "im,mpim", "", 30, false)
+			errs <- err
+		}()
+	}
+	for i := 0; i < 5; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("singleflight call failed: %v", err)
+		}
+	}
+	if sb.listCalls != 1 {
+		t.Fatalf("expected singleflight to collapse 5 concurrent calls to 1, got %d", sb.listCalls)
+	}
+
+	// SendMessage failure must restore draftText so user never loses typed message.
+	sb.sendErr = io.ErrUnexpectedEOF
+	widgetCaps := godeplugin.CapabilityList{godeplugin.CapabilityNative, godeplugin.CapabilityWidgets}
+	sess, _, err := p.Open(ctx, godeplugin.OpenRequest{
+		SessionID: "s-err", ProviderID: slackWorkspacePanel, Mode: "panel", Renderer: "native",
+		RenderCapabilities: &widgetCaps,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer sess.Close(ctx)
+	_, _ = sess.View(ctx, godeplugin.ViewRequest{SessionID: "s-err", ViewID: "main"})
+	_, _ = sess.Event(ctx, godeplugin.EventRequest{
+		SessionID: "s-err", ViewID: "main", OpID: "d1", Type: "change", NodeID: "composer_input",
+		Payload: json.RawMessage(`{"value":"important unsent message"}`),
+	})
+	_, _ = sess.Event(ctx, godeplugin.EventRequest{
+		SessionID: "s-err", ViewID: "main", OpID: "d2", Type: "activate", NodeID: "composer_send",
+	})
+	ws := sess.(*slackWorkspaceSession)
+	ws.mu.Lock()
+	gotDraft := ws.draftText
+	ws.mu.Unlock()
+	if gotDraft != "important unsent message" {
+		t.Fatalf("expected draftText restored on send failure, got %q", gotDraft)
+	}
+}
+
+func TestSidebarNoDuplicateLeftRightStarIcons(t *testing.T) {
+	ctx := context.Background()
+	p := NewSlackPlugin()
+	p.SetBackend(newStubBackend())
+
+	for _, tab := range []string{"channels", "dms"} {
+		res, err := p.QueryView(ctx, godeplugin.ViewQueryParams{ViewID: slackSidebarViewID, Tab: tab})
+		if err != nil {
+			t.Fatalf("QueryView(%s) failed: %v", tab, err)
+		}
+		for _, it := range res.Items {
+			if it.QuickAction != nil && it.Icon == it.QuickAction.Icon {
+				t.Fatalf("tab=%s item=%s has identical left/right icon %q", tab, it.ID, it.Icon)
+			}
+			if strings.Contains(it.Subtitle, "▶") {
+				t.Fatalf("tab=%s item=%s has misleading play-triangle subtitle %q", tab, it.ID, it.Subtitle)
+			}
+		}
 	}
 }

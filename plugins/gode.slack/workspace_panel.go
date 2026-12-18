@@ -42,32 +42,37 @@ type slackWorkspaceSession struct {
 	id         string
 	renderer   string
 	hasWidgets bool
+	openedAt   time.Time
 
-	mu             sync.Mutex
-	closed         bool
-	viewVersions   map[string]uint64
-	viewDirty      map[string]bool
-	tab            string
-	filterMode     string
-	query          string
-	rawChannels    []Channel
-	channelMeta    map[string]Channel
-	activeID       string
-	pendingID      string
-	messages       []Message
-	hasMoreMsgs    bool
-	nextMsgCursor  string
-	threadTS       string
-	threadMessages []Message
-	searchHits     []SearchHit
-	draftText      string
-	replyDraft     string
-	loading        bool
-	loadingLabel   string
-	loadingSeq     uint64
-	notice         string
-	noticeTone     string
-	errMsg         string
+	mu                sync.Mutex
+	closed            bool
+	viewVersions      map[string]uint64
+	viewDirty         map[string]bool
+	stateSeq          uint64
+	renderedSeq       uint64
+	retryTimer        *time.Timer
+	tab               string
+	filterMode        string
+	query             string
+	lastSearchedQuery string
+	rawChannels       []Channel
+	channelMeta       map[string]Channel
+	activeID          string
+	pendingID         string
+	messages          []Message
+	hasMoreMsgs       bool
+	nextMsgCursor     string
+	threadTS          string
+	threadMessages    []Message
+	searchHits        []SearchHit
+	draftText         string
+	replyDraft        string
+	loading           bool
+	loadingLabel      string
+	loadingSeq        uint64
+	notice            string
+	noticeTone        string
+	errMsg            string
 }
 
 func (p *SlackPlugin) setWorkspaceTarget(ctx context.Context, channelID, threadTS string) {
@@ -122,6 +127,8 @@ func (p *SlackPlugin) closeChannelInWorkspaces(channelID string) {
 		if strings.EqualFold(s.activeID, channelID) {
 			s.activeID = ""
 			s.messages = nil
+			s.hasMoreMsgs = false
+			s.nextMsgCursor = ""
 			s.threadTS = ""
 			s.threadMessages = nil
 			s.notice = "已隐藏并关闭该会话"
@@ -149,6 +156,19 @@ func (p *SlackPlugin) invalidateWorkspaceSessions() {
 	}
 }
 
+func (p *SlackPlugin) refreshWorkspaceSessions(ctx context.Context) {
+	p.workspaceMu.Lock()
+	sessions := make([]*slackWorkspaceSession, 0, len(p.workspaceSessions))
+	for _, s := range p.workspaceSessions {
+		sessions = append(sessions, s)
+	}
+	p.workspaceMu.Unlock()
+
+	for _, s := range sessions {
+		s.triggerRefreshAll(ctx)
+	}
+}
+
 // Open implements godeplugin.Provider for the pure native Slack Workspace panel.
 func (p *SlackPlugin) Open(ctx context.Context, req godeplugin.OpenRequest, source godeplugin.Snapshot) (godeplugin.Session, godeplugin.State, error) {
 	if ctx.Err() != nil {
@@ -163,6 +183,7 @@ func (p *SlackPlugin) Open(ctx context.Context, req godeplugin.OpenRequest, sour
 		id:           req.SessionID,
 		renderer:     req.Renderer,
 		hasWidgets:   slices.Contains(req.EffectiveRenderCapabilities(), godeplugin.CapabilityWidgets),
+		openedAt:     time.Now(),
 		viewVersions: map[string]uint64{},
 		viewDirty:    map[string]bool{},
 		tab:          "channels",
@@ -186,6 +207,10 @@ func (p *SlackPlugin) Open(ctx context.Context, req godeplugin.OpenRequest, sour
 func (s *slackWorkspaceSession) Close(context.Context) error {
 	s.mu.Lock()
 	s.closed = true
+	if s.retryTimer != nil {
+		s.retryTimer.Stop()
+		s.retryTimer = nil
+	}
 	s.mu.Unlock()
 
 	s.plugin.workspaceMu.Lock()
@@ -195,6 +220,7 @@ func (s *slackWorkspaceSession) Close(context.Context) error {
 }
 
 func (s *slackWorkspaceSession) markViewsDirtyLocked() {
+	s.stateSeq++
 	if s.viewDirty == nil {
 		s.viewDirty = map[string]bool{}
 	}
@@ -203,13 +229,7 @@ func (s *slackWorkspaceSession) markViewsDirtyLocked() {
 	}
 }
 
-func (s *slackWorkspaceSession) invalidateHost() {
-	s.mu.Lock()
-	hasRendered := len(s.viewVersions) > 0
-	s.mu.Unlock()
-	if !hasRendered {
-		return
-	}
+func (s *slackWorkspaceSession) sendHostInvalidate() {
 	s.plugin.mu.RLock()
 	srv := s.plugin.server
 	hasEv := s.plugin.hasEvents
@@ -219,12 +239,64 @@ func (s *slackWorkspaceSession) invalidateHost() {
 	}
 }
 
+// invalidateHost notifies the Gode host that the panel view needs a fresh render.
+// During the initial Open -> View -> hints.attach/postUI window, a background fetch
+// may complete right before the host attaches invalidation hints; we schedule a
+// single coalesced retry check so an early invalidation can never be silently dropped.
+func (s *slackWorkspaceSession) invalidateHost() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	hasRendered := len(s.viewVersions) > 0
+	nearStartup := time.Since(s.openedAt) < 800*time.Millisecond
+	needRetry := !hasRendered || nearStartup
+	if needRetry && s.retryTimer == nil && s.plugin.eventsEnabled() {
+		s.retryTimer = time.AfterFunc(160*time.Millisecond, s.retryInvalidateIfPending)
+	}
+	s.mu.Unlock()
+
+	if hasRendered {
+		s.sendHostInvalidate()
+	}
+}
+
+func (s *slackWorkspaceSession) retryInvalidateIfPending() {
+	s.mu.Lock()
+	s.retryTimer = nil
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	hasRendered := len(s.viewVersions) > 0
+	pending := s.renderedSeq < s.stateSeq
+	if !hasRendered && pending && time.Since(s.openedAt) < 3*time.Second {
+		s.retryTimer = time.AfterFunc(180*time.Millisecond, s.retryInvalidateIfPending)
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	if hasRendered && pending {
+		s.sendHostInvalidate()
+	}
+}
+
+func (s *slackWorkspaceSession) isCurrentSeq(seq uint64) bool {
+	if seq == 0 || !s.plugin.eventsEnabled() {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.closed && s.loadingSeq == seq
+}
+
 // runAsyncOrSync executes a slow backend operation asynchronously (showing an instant
 // native indeterminate progress bar and calling srv.Invalidate on completion) when
 // events/1 is negotiated, or synchronously in unit tests without an event stream.
-func (s *slackWorkspaceSession) runAsyncOrSync(ctx context.Context, label string, pendingID string, fn func(context.Context)) {
+func (s *slackWorkspaceSession) runAsyncOrSync(ctx context.Context, label string, pendingID string, fn func(context.Context, uint64)) {
 	if !s.plugin.eventsEnabled() {
-		fn(ctx)
+		fn(ctx, 0)
 		return
 	}
 	s.mu.Lock()
@@ -232,9 +304,7 @@ func (s *slackWorkspaceSession) runAsyncOrSync(ctx context.Context, label string
 	s.loadingLabel = label
 	s.loadingSeq++
 	seq := s.loadingSeq
-	if pendingID != "" {
-		s.pendingID = pendingID
-	}
+	s.pendingID = pendingID
 	s.errMsg = ""
 	s.markViewsDirtyLocked()
 	s.mu.Unlock()
@@ -244,7 +314,7 @@ func (s *slackWorkspaceSession) runAsyncOrSync(ctx context.Context, label string
 	go func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
-		fn(bgCtx)
+		fn(bgCtx, seq)
 
 		s.mu.Lock()
 		if s.closed {
@@ -262,25 +332,60 @@ func (s *slackWorkspaceSession) runAsyncOrSync(ctx context.Context, label string
 	}()
 }
 
+func (s *slackWorkspaceSession) inferTabForChannel(channelID string) string {
+	channelID = strings.TrimSpace(channelID)
+	if channelID == "" {
+		return ""
+	}
+	if ch, ok := s.lookupChannelMeta(channelID); ok {
+		if ch.Kind == "im" || ch.Kind == "mpim" {
+			return "dms"
+		}
+		if ch.Kind == "public" || ch.Kind == "private" {
+			return "channels"
+		}
+	}
+	if strings.HasPrefix(strings.ToUpper(channelID), "D") {
+		return "dms"
+	}
+	return ""
+}
+
+func (s *slackWorkspaceSession) alignTabForChannel(channelID string) {
+	want := s.inferTabForChannel(channelID)
+	if want == "" {
+		return
+	}
+	s.mu.Lock()
+	changed := s.tab != want
+	if changed {
+		s.tab = want
+		s.filterMode = "default"
+	}
+	s.mu.Unlock()
+	if changed {
+		types := s.channelTypesForTab(want)
+		if cached, ok := s.plugin.cache.GetChannels(types); ok {
+			s.applyRawChannels(cached.Channels)
+		}
+	}
+}
+
 func (s *slackWorkspaceSession) loadInitial(ctx context.Context, targetCh, targetTS string) {
 	b := s.plugin.getBackend()
 	if b == nil || !b.Configured() {
 		return
 	}
-	// If targetCh is a DM (starts with D) or cached as im/mpim, open the DMs tab directly.
 	if targetCh != "" {
-		if ch, ok := s.plugin.cache.LookupChannel(targetCh); ok && (ch.Kind == "im" || ch.Kind == "mpim") {
+		if want := s.inferTabForChannel(targetCh); want != "" {
 			s.mu.Lock()
-			s.tab = "dms"
-			s.mu.Unlock()
-		} else if strings.HasPrefix(strings.ToUpper(targetCh), "D") {
-			s.mu.Lock()
-			s.tab = "dms"
+			s.tab = want
 			s.mu.Unlock()
 		}
 	}
 
-	types := s.channelTypesForTab(s.currentTab())
+	tab := s.currentTab()
+	types := s.channelTypesForTab(tab)
 	if cached, ok := s.plugin.cache.GetChannels(types); ok {
 		s.applyRawChannels(cached.Channels)
 		chID := strings.TrimSpace(targetCh)
@@ -296,8 +401,11 @@ func (s *slackWorkspaceSession) loadInitial(ctx context.Context, targetCh, targe
 		return
 	}
 
-	s.runAsyncOrSync(ctx, "正在连接 Slack 并拉取会话列表…", targetCh, func(bg context.Context) {
-		if err := s.reloadChannelsSync(bg, false); err != nil {
+	s.runAsyncOrSync(ctx, "正在连接 Slack 并拉取会话列表…", targetCh, func(bg context.Context, seq uint64) {
+		if err := s.reloadChannelsSync(bg, tab, seq, false); err != nil {
+			return
+		}
+		if !s.isCurrentSeq(seq) {
 			return
 		}
 		chID := strings.TrimSpace(targetCh)
@@ -308,10 +416,33 @@ func (s *slackWorkspaceSession) loadInitial(ctx context.Context, targetCh, targe
 			}
 		}
 		if chID != "" {
-			_ = s.selectChannelSync(bg, chID, false)
-			if targetTS != "" {
-				_ = s.openThreadSync(bg, chID, targetTS, false)
+			_ = s.selectChannelSync(bg, chID, seq, false)
+			if targetTS != "" && s.isCurrentSeq(seq) {
+				_ = s.openThreadSync(bg, chID, targetTS, seq, false)
 			}
+		}
+	})
+}
+
+func (s *slackWorkspaceSession) triggerRefreshAll(ctx context.Context) {
+	s.mu.Lock()
+	activeID := s.activeID
+	threadTS := s.threadTS
+	tab := s.tab
+	s.mu.Unlock()
+	if tab == "search" {
+		tab = "channels"
+	}
+	s.runAsyncOrSync(ctx, "正在刷新最新 Slack 数据…", activeID, func(bg context.Context, seq uint64) {
+		_ = s.reloadChannelsSync(bg, tab, seq, true)
+		if activeID != "" && s.isCurrentSeq(seq) {
+			_ = s.selectChannelSync(bg, activeID, seq, true)
+			if threadTS != "" && s.isCurrentSeq(seq) {
+				_ = s.openThreadSync(bg, activeID, threadTS, seq, true)
+			}
+		}
+		if s.isCurrentSeq(seq) {
+			s.setNotice("已刷新最新 Slack 数据", "ok")
 		}
 	})
 }
@@ -347,30 +478,29 @@ func (s *slackWorkspaceSession) visibleChannelsLockedCopy() []Channel {
 	return page.Channels
 }
 
-func (s *slackWorkspaceSession) reloadChannelsSync(ctx context.Context, refresh bool) error {
-	tab := s.currentTab()
-	if tab == "search" {
+func (s *slackWorkspaceSession) reloadChannelsSync(ctx context.Context, expectedTab string, seq uint64, refresh bool) error {
+	tab := expectedTab
+	if tab == "" || tab == "search" {
 		tab = "channels"
 	}
 	types := s.channelTypesForTab(tab)
-	if !refresh {
-		if cached, ok := s.plugin.cache.GetChannels(types); ok {
-			s.applyRawChannels(cached.Channels)
-			return nil
-		}
-	}
-	b := s.plugin.getBackend()
-	if b == nil || !b.Configured() {
-		return fmt.Errorf("Slack 未配置")
-	}
-	page, err := b.ListChannels(ctx, types, "", 30)
+	page, err := s.plugin.cachedRawListChannels(ctx, types, "", 30, refresh)
 	if err != nil {
-		s.setError("加载会话列表失败: " + err.Error())
+		if s.isCurrentSeq(seq) {
+			s.setError("加载会话列表失败: " + err.Error())
+		}
 		return err
 	}
-	s.plugin.cache.PutChannels(types, page)
-	s.applyRawChannels(page.Channels)
+	if !s.isCurrentSeq(seq) {
+		return nil
+	}
 	s.mu.Lock()
+	if s.tab == tab {
+		s.rawChannels = slices.Clone(page.Channels)
+	}
+	for _, ch := range page.Channels {
+		s.channelMeta[ch.ID] = ch
+	}
 	s.errMsg = ""
 	s.mu.Unlock()
 	return nil
@@ -383,12 +513,20 @@ func (s *slackWorkspaceSession) triggerSelectChannel(ctx context.Context, channe
 		return
 	}
 	s.plugin.markRecent(channelID)
+	s.alignTabForChannel(channelID)
 
 	// Fast path: if messages (and optional thread) are already cached and no refresh requested, switch instantly.
 	if !refresh {
 		if _, ok := s.plugin.cache.GetMessages(channelID); ok {
 			if threadTS == "" {
-				_ = s.selectChannelSync(ctx, channelID, false)
+				s.mu.Lock()
+				s.loadingSeq++
+				s.loading = false
+				s.loadingLabel = ""
+				s.pendingID = ""
+				seq := s.loadingSeq
+				s.mu.Unlock()
+				_ = s.selectChannelSync(ctx, channelID, seq, false)
 				s.mu.Lock()
 				s.markViewsDirtyLocked()
 				s.mu.Unlock()
@@ -396,8 +534,15 @@ func (s *slackWorkspaceSession) triggerSelectChannel(ctx context.Context, channe
 				return
 			}
 			if _, tok := s.plugin.cache.GetThread(channelID, threadTS); tok {
-				_ = s.selectChannelSync(ctx, channelID, false)
-				_ = s.openThreadSync(ctx, channelID, threadTS, false)
+				s.mu.Lock()
+				s.loadingSeq++
+				s.loading = false
+				s.loadingLabel = ""
+				s.pendingID = ""
+				seq := s.loadingSeq
+				s.mu.Unlock()
+				_ = s.selectChannelSync(ctx, channelID, seq, false)
+				_ = s.openThreadSync(ctx, channelID, threadTS, seq, false)
 				s.mu.Lock()
 				s.markViewsDirtyLocked()
 				s.mu.Unlock()
@@ -409,12 +554,12 @@ func (s *slackWorkspaceSession) triggerSelectChannel(ctx context.Context, channe
 
 	label := "正在拉取会话消息…"
 	if ch, ok := s.lookupChannelMeta(channelID); ok {
-		label = fmt.Sprintf("正在拉取 %s 的消息…", truncateRunes(formatChannelDisplay(ch), 28))
+		label = fmt.Sprintf("正在拉取 %s 的消息…", truncateRunes(formatChannelDisplay(ch), 24))
 	}
-	s.runAsyncOrSync(ctx, label, channelID, func(bg context.Context) {
-		_ = s.selectChannelSync(bg, channelID, refresh)
-		if threadTS != "" {
-			_ = s.openThreadSync(bg, channelID, threadTS, refresh)
+	s.runAsyncOrSync(ctx, label, channelID, func(bg context.Context, seq uint64) {
+		_ = s.selectChannelSync(bg, channelID, seq, refresh)
+		if threadTS != "" && s.isCurrentSeq(seq) {
+			_ = s.openThreadSync(bg, channelID, threadTS, seq, refresh)
 		}
 	})
 }
@@ -429,11 +574,16 @@ func (s *slackWorkspaceSession) lookupChannelMeta(channelID string) (Channel, bo
 	return s.plugin.cache.LookupChannel(channelID)
 }
 
-func (s *slackWorkspaceSession) selectChannelSync(ctx context.Context, channelID string, refresh bool) error {
+func (s *slackWorkspaceSession) selectChannelSync(ctx context.Context, channelID string, seq uint64, refresh bool) error {
 	page, err := s.plugin.cachedReadChannel(ctx, channelID, "", 20, refresh)
 	if err != nil {
-		s.setError("读取消息失败: " + err.Error())
+		if s.isCurrentSeq(seq) {
+			s.setError("读取消息失败: " + err.Error())
+		}
 		return err
+	}
+	if !s.isCurrentSeq(seq) {
+		return nil
 	}
 
 	s.mu.Lock()
@@ -442,7 +592,11 @@ func (s *slackWorkspaceSession) selectChannelSync(ctx context.Context, channelID
 		if cached, ok := s.plugin.cache.LookupChannel(channelID); ok {
 			ch = cached
 		} else {
-			ch = Channel{ID: channelID, Name: page.ChannelName, Kind: "public"}
+			kind := "public"
+			if strings.HasPrefix(strings.ToUpper(channelID), "D") {
+				kind = "im"
+			}
+			ch = Channel{ID: channelID, Name: page.ChannelName, Kind: kind}
 		}
 	}
 	if ch.Name == "" {
@@ -454,7 +608,7 @@ func (s *slackWorkspaceSession) selectChannelSync(ctx context.Context, channelID
 	ch.Pinned = s.plugin.isPinned(ch)
 	s.channelMeta[channelID] = ch
 	s.activeID = channelID
-	s.messages = sortMessagesChronologically(page.Messages)
+	s.messages = dedupeMessagesChronologically(page.Messages)
 	s.hasMoreMsgs = page.HasMore
 	s.nextMsgCursor = page.NextCursor
 	s.threadTS = ""
@@ -464,16 +618,23 @@ func (s *slackWorkspaceSession) selectChannelSync(ctx context.Context, channelID
 	return nil
 }
 
-func (s *slackWorkspaceSession) openThreadSync(ctx context.Context, channelID, threadTS string, refresh bool) error {
+func (s *slackWorkspaceSession) openThreadSync(ctx context.Context, channelID, threadTS string, seq uint64, refresh bool) error {
 	page, err := s.plugin.cachedReadThread(ctx, channelID, threadTS, "", 30, refresh)
 	if err != nil {
-		s.setError("读取 Thread 失败: " + err.Error())
+		if s.isCurrentSeq(seq) {
+			s.setError("读取 Thread 失败: " + err.Error())
+		}
 		return err
 	}
+	if !s.isCurrentSeq(seq) {
+		return nil
+	}
 	s.mu.Lock()
-	s.threadTS = threadTS
-	s.threadMessages = sortMessagesChronologically(page.Messages)
-	s.errMsg = ""
+	if strings.EqualFold(s.activeID, channelID) {
+		s.threadTS = threadTS
+		s.threadMessages = dedupeMessagesChronologically(page.Messages)
+		s.errMsg = ""
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -483,6 +644,7 @@ func (s *slackWorkspaceSession) triggerSearch(ctx context.Context, query string,
 	s.mu.Lock()
 	s.tab = "search"
 	s.query = query
+	s.lastSearchedQuery = query
 	s.mu.Unlock()
 	if query == "" {
 		s.mu.Lock()
@@ -492,10 +654,15 @@ func (s *slackWorkspaceSession) triggerSearch(ctx context.Context, query string,
 		s.invalidateHost()
 		return
 	}
-	s.runAsyncOrSync(ctx, fmt.Sprintf("正在跨频道搜索 %q…", truncateRunes(query, 24)), "", func(bg context.Context) {
+	s.runAsyncOrSync(ctx, fmt.Sprintf("正在跨频道搜索 %q…", truncateRunes(query, 24)), "", func(bg context.Context, seq uint64) {
 		page, err := s.plugin.cachedSearch(bg, query, 15, refresh)
 		if err != nil {
-			s.setError("搜索失败: " + err.Error())
+			if s.isCurrentSeq(seq) {
+				s.setError("搜索失败: " + err.Error())
+			}
+			return
+		}
+		if !s.isCurrentSeq(seq) {
 			return
 		}
 		s.mu.Lock()
@@ -522,7 +689,7 @@ func (s *slackWorkspaceSession) setNotice(msg, tone string) {
 	s.mu.Unlock()
 }
 
-func (s *slackWorkspaceSession) snapshotViewModel() slackPanelViewModel {
+func (s *slackWorkspaceSession) snapshotViewModel() (slackPanelViewModel, uint64, string, string) {
 	b := s.plugin.getBackend()
 	configured := b != nil && b.Configured()
 	label := "未配置"
@@ -533,11 +700,14 @@ func (s *slackWorkspaceSession) snapshotViewModel() slackPanelViewModel {
 	}
 
 	s.mu.Lock()
+	snapSeq := s.stateSeq
 	rawCh := slices.Clone(s.rawChannels)
 	fm := s.filterMode
 	activeID := s.activeID
 	activeCh, hasMeta := s.channelMeta[activeID]
 	msgs := slices.Clone(s.messages)
+	draft := s.draftText
+	replyDraft := s.replyDraft
 	vm := slackPanelViewModel{
 		Configured:     configured,
 		BackendLabel:   label,
@@ -571,14 +741,14 @@ func (s *slackWorkspaceSession) snapshotViewModel() slackPanelViewModel {
 		vm.ActiveChannel = &activeCh
 	}
 	vm.Messages = s.plugin.filterVisibleMessages(activeID, msgs)
-	return vm
+	return vm, snapSeq, draft, replyDraft
 }
 
 func (s *slackWorkspaceSession) View(ctx context.Context, req godeplugin.ViewRequest) (godeplugin.ViewResult, error) {
 	if ctx.Err() != nil {
 		return godeplugin.ViewResult{}, ctx.Err()
 	}
-	vm := s.snapshotViewModel()
+	vm, snapSeq, draft, replyDraft := s.snapshotViewModel()
 	s.mu.Lock()
 	if s.viewVersions == nil {
 		s.viewVersions = map[string]uint64{}
@@ -596,9 +766,15 @@ func (s *slackWorkspaceSession) View(ctx context.Context, req godeplugin.ViewReq
 		delete(s.viewDirty, req.ViewID)
 	}
 	s.viewVersions[req.ViewID] = ver
-	draft := s.draftText
-	replyDraft := s.replyDraft
+	if snapSeq > s.renderedSeq {
+		s.renderedSeq = snapSeq
+	}
+	mutatedConcurrently := s.stateSeq > snapSeq
 	s.mu.Unlock()
+
+	if mutatedConcurrently {
+		s.invalidateHost()
+	}
 
 	if s.hasWidgets {
 		return godeplugin.ViewResult{
@@ -635,7 +811,88 @@ func filterOptionsForTab(tab string, hiddenCount int) []godeplugin.Option {
 	}
 }
 
-// nativeWidgetsView builds the pure native Gode M0-M4 ui.widgets/1 Slack workbench.
+// formatMessagesMarkdown builds a Gode-budget-safe markdown feed (<= maxBytes,
+// <= maxLines, valid UTF-8, no giant pipe tables that could exceed host limits).
+func formatMessagesMarkdown(msgs []Message, maxBytes, maxLines int) string {
+	const maxPerMsgBytes = 3000
+	const maxPerMsgLines = 60
+
+	var sb strings.Builder
+	linesUsed := 0
+	for i, m := range msgs {
+		author := strings.TrimSpace(strings.ToValidUTF8(m.Author, ""))
+		if author == "" {
+			author = "Slack"
+		}
+		timeTxt := strings.TrimSpace(strings.ToValidUTF8(m.TimeText, ""))
+		body := sanitizeMessageMarkdownBody(m.Text, maxPerMsgBytes, maxPerMsgLines)
+		if body == "" {
+			body = "_[附件或富文本消息]_"
+		}
+
+		var block strings.Builder
+		if timeTxt != "" {
+			block.WriteString(fmt.Sprintf("**%s** `%s`\n\n%s", author, timeTxt, body))
+		} else {
+			block.WriteString(fmt.Sprintf("**%s**\n\n%s", author, body))
+		}
+		if len(m.Reactions) > 0 {
+			rs := make([]string, 0, len(m.Reactions))
+			for _, r := range m.Reactions {
+				rs = append(rs, fmt.Sprintf(":%s: %d", r.Name, r.Count))
+			}
+			block.WriteString("\n\n_" + strings.Join(rs, " · ") + "_")
+		}
+		if m.ReplyCount > 0 {
+			block.WriteString(fmt.Sprintf("  ·  `🧵 %d 条回复`", m.ReplyCount))
+		}
+		if i < len(msgs)-1 {
+			block.WriteString("\n\n---\n\n")
+		}
+
+		chunk := block.String()
+		chunkLines := strings.Count(chunk, "\n") + 1
+		if sb.Len()+len(chunk) > maxBytes || linesUsed+chunkLines > maxLines {
+			if sb.Len() > 0 {
+				sb.WriteString("\n\n_（其余消息因体积限制已省略）_")
+			}
+			break
+		}
+		sb.WriteString(chunk)
+		linesUsed += chunkLines
+	}
+	return sb.String()
+}
+
+func sanitizeMessageMarkdownBody(raw string, maxBytes, maxLines int) string {
+	s := strings.TrimSpace(strings.ToValidUTF8(strings.ReplaceAll(raw, "\r\n", "\n"), ""))
+	if s == "" {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	truncated := false
+	if len(lines) > maxLines {
+		lines = lines[:maxLines]
+		truncated = true
+	}
+	// Guard against wide pipe-heavy log pastes triggering GFM table column/cell limits.
+	for i, line := range lines {
+		if strings.Count(line, "|") > 12 {
+			lines[i] = strings.ReplaceAll(line, "|", "¦")
+		}
+	}
+	out := strings.Join(lines, "\n")
+	if len(out) > maxBytes {
+		out = truncateUTF8Bytes(out, maxBytes)
+		truncated = false // truncateUTF8Bytes already adds ellipsis
+	}
+	if truncated {
+		out += "\n…（已截断）"
+	}
+	return out
+}
+
+// nativeWidgetsView builds the pure native Gode ui.widgets/1 Slack workbench.
 func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft, replyDraft string) *godeplugin.Node {
 	if !vm.Configured {
 		return &godeplugin.Node{
@@ -656,13 +913,18 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 		}
 	}
 
-	// Left pane: tabs + sort/filter selector + searchable list
+	selectedTab := vm.Tab
+	if selectedTab != "channels" && selectedTab != "dms" && selectedTab != "search" {
+		selectedTab = "channels"
+	}
+
+	// Left pane: tabs + sort/filter selector + searchable list + quick status card
 	leftChildren := []godeplugin.Node{
 		{
 			ID:   "sb_tabs",
 			Type: "tabs",
 			Props: godeplugin.NodeProps{
-				Selected: vm.Tab,
+				Selected: selectedTab,
 				Items: []godeplugin.Option{
 					{ID: "channels", Title: "频道"},
 					{ID: "dms", Title: "私信"},
@@ -673,28 +935,39 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 		},
 	}
 
-	if vm.Tab == "search" {
+	if selectedTab == "search" {
 		leftChildren = append(leftChildren, godeplugin.Node{
 			ID:    "search_row",
 			Type:  "row",
 			Props: godeplugin.NodeProps{Gap: 6},
 			Children: []godeplugin.Node{
-				{ID: "search_input", Type: "input", Props: godeplugin.NodeProps{Value: vm.Query, Placeholder: "输入关键词搜索 Slack 消息…", Grow: 1}, Events: []string{"change"}},
+				{ID: "search_input", Type: "input", Props: godeplugin.NodeProps{Value: vm.Query, Placeholder: "关键词，回车搜索…", Grow: 1}, Events: []string{"change"}},
 				{ID: "search_submit", Type: "button", Props: godeplugin.NodeProps{Text: "搜索"}, Events: []string{"activate"}},
 			},
 		})
 		hitItems := make([]godeplugin.ListItem, 0, len(vm.SearchHits))
+		seenHitIDs := map[string]bool{}
 		for i, h := range vm.SearchHits {
 			hitID := fmt.Sprintf("hit_%d_%s", i, sanitizeSurfaceToken(h.ChannelID))
+			if seenHitIDs[hitID] {
+				continue
+			}
+			seenHitIDs[hitID] = true
 			title := "#" + h.ChannelName
 			if h.ChannelName == "" {
 				title = h.ChannelID
 			}
+			if title == "" {
+				title = "Slack"
+			}
+			if h.Author != "" {
+				title += " · " + h.Author
+			}
 			hitItems = append(hitItems, godeplugin.ListItem{
 				ID:       hitID,
-				Title:    title + " · " + h.Author,
-				Subtitle: truncateRunes(h.Text, 80),
-				Badge:    truncateRunes(h.TimeText, 24),
+				Title:    truncateRunes(title, 30),
+				Subtitle: truncateRunes(strings.ReplaceAll(h.Text, "\n", " "), 20),
+				Badge:    truncateRunes(h.TimeText, 12),
 				Tone:     "accent",
 			})
 		}
@@ -705,7 +978,7 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 			Events: []string{"list.select", "list.activate"},
 		})
 	} else {
-		opts := filterOptionsForTab(vm.Tab, vm.HiddenCount)
+		opts := filterOptionsForTab(selectedTab, vm.HiddenCount)
 		selectedFilter := vm.FilterMode
 		if !slices.ContainsFunc(opts, func(o godeplugin.Option) bool { return o.ID == selectedFilter }) {
 			selectedFilter = opts[0].ID
@@ -713,11 +986,12 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 		leftChildren = append(leftChildren, godeplugin.Node{
 			ID:     "filter_select",
 			Type:   "select",
-			Props:  godeplugin.NodeProps{Label: "排序/筛选", Value: selectedFilter, Options: opts},
+			Props:  godeplugin.NodeProps{Label: "排序与筛选", Value: selectedFilter, Options: opts},
 			Events: []string{"change"},
 		})
 
 		listItems := make([]godeplugin.ListItem, 0, len(vm.Channels))
+		seenItemIDs := map[string]bool{}
 		selectedID := ""
 		targetSelected := vm.PendingID
 		if targetSelected == "" && vm.ActiveChannel != nil {
@@ -725,6 +999,17 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 		}
 		for _, ch := range vm.Channels {
 			itemID := "ch_" + sanitizeSurfaceToken(ch.ID)
+			if seenItemIDs[itemID] {
+				continue
+			}
+			seenItemIDs[itemID] = true
+			title := truncateRunes(formatChannelDisplay(ch), 32)
+			if strings.TrimSpace(title) == "" {
+				title = ch.ID
+			}
+			if strings.TrimSpace(title) == "" {
+				title = "未命名会话"
+			}
 			badge := ""
 			tone := ""
 			if vm.Loading && vm.PendingID != "" && strings.EqualFold(ch.ID, vm.PendingID) {
@@ -740,10 +1025,11 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 				badge = "群聊"
 				tone = "muted"
 			}
+			// Keep subtitle ultra-short (timestamp only) so 30px single-line rows never crush Title.
 			listItems = append(listItems, godeplugin.ListItem{
 				ID:       itemID,
-				Title:    truncateRunes(formatChannelDisplay(ch), 36),
-				Subtitle: truncateRunes(firstNonEmpty(ch.Topic, ch.Purpose, ch.ID), 54),
+				Title:    title,
+				Subtitle: shortChannelTime(ch),
 				Badge:    badge,
 				Tone:     tone,
 			})
@@ -757,31 +1043,72 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 			Props:  godeplugin.NodeProps{List: &godeplugin.ListProps{Items: listItems, Selected: selectedID, Searchable: true}},
 			Events: []string{"list.select", "list.activate"},
 		})
+
+		// Compact status & quick filter card below the list so the left pane stays informative and balanced.
+		summaryText := fmt.Sprintf("当前显示 %d 个会话", len(listItems))
+		if vm.HiddenCount > 0 {
+			summaryText += fmt.Sprintf(" · 已隐藏 %d 个", vm.HiddenCount)
+		}
+		if vm.LastLatencyMs > 0 {
+			summaryText += fmt.Sprintf(" · 延迟 %dms", vm.LastLatencyMs)
+		}
+		statusCardChildren := []godeplugin.Node{
+			{ID: "left_summary_txt", Type: "text", Props: godeplugin.NodeProps{Text: summaryText, Tone: "muted"}},
+		}
+		if selectedFilter == "hidden" {
+			statusCardChildren = append(statusCardChildren, godeplugin.Node{
+				ID:     "show_default_filter",
+				Type:   "button",
+				Props:  godeplugin.NodeProps{Text: "↩ 返回正常会话列表"},
+				Events: []string{"activate"},
+			})
+		} else if vm.HiddenCount > 0 {
+			statusCardChildren = append(statusCardChildren, godeplugin.Node{
+				ID:     "show_hidden_filter",
+				Type:   "button",
+				Props:  godeplugin.NodeProps{Text: fmt.Sprintf("管理已隐藏会话 (%d)", vm.HiddenCount)},
+				Events: []string{"activate"},
+			})
+		}
+		leftChildren = append(leftChildren, godeplugin.Node{
+			ID:       "left_status_card",
+			Type:     "card",
+			Props:    godeplugin.NodeProps{Padding: 10, Gap: 6, Card: &godeplugin.CardProps{Title: "工作台概览"}},
+			Children: statusCardChildren,
+		})
 	}
 
 	leftPane := godeplugin.Node{
 		ID:       "left_pane",
 		Type:     "column",
-		Props:    godeplugin.NodeProps{Padding: 10, Gap: 8},
+		Props:    godeplugin.NodeProps{Padding: 8, Gap: 8},
 		Children: leftChildren,
 	}
 
 	// Right pane: header + sort/hide toolbar + native progress bar + messages + thread + composer
 	rightChildren := []godeplugin.Node{}
 	headerTitle := "选择一个 Slack 会话开始聊天"
-	headerSub := vm.BackendLabel
+	headerSub := ""
 	if vm.ActiveChannel != nil {
 		headerTitle = formatChannelDisplay(*vm.ActiveChannel)
 		if vm.ActiveChannel.Topic != "" {
 			headerSub = truncateRunes(vm.ActiveChannel.Topic, 120)
+		} else if vm.ActiveChannel.Purpose != "" {
+			headerSub = truncateRunes(vm.ActiveChannel.Purpose, 120)
 		} else if vm.LastLatencyMs > 0 {
-			headerSub = fmt.Sprintf("%s · 最近同步 %dms", vm.BackendLabel, vm.LastLatencyMs)
+			headerSub = fmt.Sprintf("会话 ID: %s · 最近同步 %dms", vm.ActiveChannel.ID, vm.LastLatencyMs)
+		} else {
+			headerSub = "会话 ID: " + vm.ActiveChannel.ID
 		}
 	}
 
+	badgeText := truncateUTF8Bytes(vm.BackendLabel, 56)
+	if badgeText == "" {
+		badgeText = "Slack"
+	}
 	headerRow := []godeplugin.Node{
 		{ID: "ch_title", Type: "text", Props: godeplugin.NodeProps{Text: truncateRunes(headerTitle, 48), Tone: "accent", Grow: 1}},
-		{ID: "mode_badge", Type: "badge", Props: godeplugin.NodeProps{Text: truncateRunes(vm.BackendLabel, 28), Tone: "success"}},
+		{ID: "mode_badge", Type: "badge", Props: godeplugin.NodeProps{Text: badgeText, Tone: "success"}},
 		{ID: "refresh", Type: "button", Props: godeplugin.NodeProps{Text: "刷新"}, Events: []string{"activate"}},
 	}
 	rightChildren = append(rightChildren, godeplugin.Node{
@@ -836,14 +1163,14 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 		rightChildren = append(rightChildren, godeplugin.Node{
 			ID:    "loading_progress",
 			Type:  "progress",
-			Props: godeplugin.NodeProps{Tone: "accent", Progress: &godeplugin.ProgressProps{Indeterminate: true, Label: lbl}},
+			Props: godeplugin.NodeProps{Tone: "accent", Progress: &godeplugin.ProgressProps{Indeterminate: true, Label: truncateUTF8Bytes(lbl, 220)}},
 		})
 	}
 	if vm.Error != "" {
 		rightChildren = append(rightChildren, godeplugin.Node{
 			ID:    "err_text",
 			Type:  "text",
-			Props: godeplugin.NodeProps{Text: vm.Error, Tone: "error"},
+			Props: godeplugin.NodeProps{Text: truncateRunes(vm.Error, 300), Tone: "error"},
 		})
 	}
 	if vm.Notice != "" {
@@ -854,7 +1181,7 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 		rightChildren = append(rightChildren, godeplugin.Node{
 			ID:    "notice_text",
 			Type:  "text",
-			Props: godeplugin.NodeProps{Text: vm.Notice, Tone: tone},
+			Props: godeplugin.NodeProps{Text: truncateRunes(vm.Notice, 200), Tone: tone},
 		})
 	}
 
@@ -880,46 +1207,46 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 			})
 		}
 		if len(vm.Messages) == 0 {
+			emptyText := "当前会话暂无可见消息。"
+			if vm.Loading {
+				emptyText = "正在拉取该会话的消息记录…"
+			}
 			rightChildren = append(rightChildren, godeplugin.Node{
 				ID:    "empty_channel_msgs",
 				Type:  "text",
-				Props: godeplugin.NodeProps{Text: "当前会话暂无可见消息。", Tone: "muted"},
+				Props: godeplugin.NodeProps{Text: emptyText, Tone: "muted"},
 			})
 		} else {
-			var md strings.Builder
-			for i, m := range vm.Messages {
-				if i >= 25 {
-					break
-				}
-				md.WriteString(fmt.Sprintf("**%s** `%s`\n\n%s", m.Author, m.TimeText, m.Text))
-				if len(m.Reactions) > 0 {
-					var rs []string
-					for _, r := range m.Reactions {
-						rs = append(rs, fmt.Sprintf(":%s: %d", r.Name, r.Count))
-					}
-					md.WriteString("\n\n_" + strings.Join(rs, " · ") + "_")
-				}
-				if m.ReplyCount > 0 {
-					md.WriteString(fmt.Sprintf("  ·  `🧵 %d 条回复`", m.ReplyCount))
-				}
-				md.WriteString("\n\n---\n\n")
+			// Always show the NEWEST messages (up to 60) so loading older pages or sending
+			// a new message NEVER truncates off the latest conversation.
+			const maxDisplayMsgs = 60
+			displayOffset := 0
+			displayMsgs := vm.Messages
+			if len(vm.Messages) > maxDisplayMsgs {
+				displayOffset = len(vm.Messages) - maxDisplayMsgs
+				displayMsgs = vm.Messages[displayOffset:]
 			}
+			feedTitle := fmt.Sprintf("聊天记录（%d 条 · 从旧到新）", len(displayMsgs))
+			if displayOffset > 0 {
+				feedTitle = fmt.Sprintf("聊天记录（最近 %d / 共 %d 条 · 从旧到新）", len(displayMsgs), len(vm.Messages))
+			}
+			mdText := formatMessagesMarkdown(displayMsgs, 140<<10, 1400)
 			rightChildren = append(rightChildren, godeplugin.Node{
 				ID:    "feed_card",
 				Type:  "card",
-				Props: godeplugin.NodeProps{Card: &godeplugin.CardProps{Title: fmt.Sprintf("聊天记录（%d 条 · 从旧到新）", len(vm.Messages))}},
+				Props: godeplugin.NodeProps{Card: &godeplugin.CardProps{Title: truncateUTF8Bytes(feedTitle, 400)}},
 				Children: []godeplugin.Node{
-					{ID: "feed_md", Type: "markdown", Props: godeplugin.NodeProps{Markdown: &godeplugin.MarkdownProps{Text: md.String()}}},
+					{ID: "feed_md", Type: "markdown", Props: godeplugin.NodeProps{Markdown: &godeplugin.MarkdownProps{Text: mdText}}},
 				},
 			})
 
-			// Quick action buttons for messages with Threads or hiding noisy recent messages.
+			// Quick action buttons for recent messages with Threads or hiding the latest message.
 			msgBtns := []godeplugin.Node{}
 			startIdx := 0
-			if len(vm.Messages) > 6 {
-				startIdx = len(vm.Messages) - 6
+			if len(vm.Messages) > 8 {
+				startIdx = len(vm.Messages) - 8
 			}
-			for i := startIdx; i < len(vm.Messages); i++ {
+			for i := startIdx; i < len(vm.Messages) && len(msgBtns) < 4; i++ {
 				m := vm.Messages[i]
 				if m.TS == "" {
 					continue
@@ -933,7 +1260,6 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 					})
 				}
 			}
-			// Always allow starting a Thread on the latest message or hiding the latest message.
 			lastIdx := len(vm.Messages) - 1
 			if lastIdx >= 0 && vm.Messages[lastIdx].TS != "" {
 				if vm.Messages[lastIdx].ReplyCount == 0 {
@@ -962,19 +1288,16 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 		}
 
 		if vm.ThreadTS != "" {
-			var tmd strings.Builder
-			for _, tm := range vm.ThreadMessages {
-				tmd.WriteString(fmt.Sprintf("**%s** `%s`\n\n%s\n\n---\n\n", tm.Author, tm.TimeText, tm.Text))
-			}
-			if tmd.Len() == 0 {
-				tmd.WriteString("_正在加载 Thread 或暂无回复…_")
+			tmd := formatMessagesMarkdown(vm.ThreadMessages, 60<<10, 600)
+			if tmd == "" {
+				tmd = "_正在加载 Thread 或暂无回复…_"
 			}
 			rightChildren = append(rightChildren, godeplugin.Node{
 				ID:    "thread_card",
 				Type:  "card",
-				Props: godeplugin.NodeProps{Card: &godeplugin.CardProps{Title: fmt.Sprintf("Thread 讨论串（%d 条）", len(vm.ThreadMessages)), Subtitle: vm.ThreadTS}},
+				Props: godeplugin.NodeProps{Card: &godeplugin.CardProps{Title: truncateUTF8Bytes(fmt.Sprintf("Thread 讨论串（%d 条）", len(vm.ThreadMessages)), 400), Subtitle: truncateUTF8Bytes(vm.ThreadTS, 400)}},
 				Children: []godeplugin.Node{
-					{ID: "thread_md", Type: "markdown", Props: godeplugin.NodeProps{Markdown: &godeplugin.MarkdownProps{Text: tmd.String()}}},
+					{ID: "thread_md", Type: "markdown", Props: godeplugin.NodeProps{Markdown: &godeplugin.MarkdownProps{Text: tmd}}},
 					{
 						ID:    "thread_reply_row",
 						Type:  "row",
@@ -1003,7 +1326,7 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 	rightPane := godeplugin.Node{
 		ID:       "right_pane",
 		Type:     "column",
-		Props:    godeplugin.NodeProps{Padding: 12, Gap: 10},
+		Props:    godeplugin.NodeProps{Padding: 10, Gap: 10},
 		Children: rightChildren,
 	}
 
@@ -1013,9 +1336,9 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 		Props: godeplugin.NodeProps{
 			Split: &godeplugin.SplitProps{
 				Direction: "horizontal",
-				Ratio:     0.28,
-				MinFirst:  220,
-				MinSecond: 380,
+				Ratio:     0.30,
+				MinFirst:  240,
+				MinSecond: 400,
 			},
 		},
 		Children: []godeplugin.Node{leftPane, rightPane},
@@ -1058,10 +1381,11 @@ func (s *slackWorkspaceSession) nativeClassicView(vm slackPanelViewModel, draft 
 			Type:  "text",
 			Props: godeplugin.NodeProps{Text: formatChannelDisplay(*vm.ActiveChannel), Tone: "accent"},
 		})
-		for i, m := range vm.Messages {
-			if i >= 12 {
-				break
-			}
+		start := 0
+		if len(vm.Messages) > 12 {
+			start = len(vm.Messages) - 12
+		}
+		for i, m := range vm.Messages[start:] {
 			children = append(children, godeplugin.Node{
 				ID:    fmt.Sprintf("msg_%d", i),
 				Type:  "text",
@@ -1093,7 +1417,7 @@ func (s *slackWorkspaceSession) nativeClassicView(vm slackPanelViewModel, draft 
 }
 
 func (s *slackWorkspaceSession) Event(ctx context.Context, req godeplugin.EventRequest) (godeplugin.EventResult, error) {
-	s.handleNativeEvent(ctx, req)
+	needsRefresh := s.handleNativeEvent(ctx, req)
 
 	s.mu.Lock()
 	if s.viewVersions == nil {
@@ -1102,9 +1426,17 @@ func (s *slackWorkspaceSession) Event(ctx context.Context, req godeplugin.EventR
 	ver := s.viewVersions[req.ViewID]
 	if ver == 0 {
 		ver = 1
-	} else {
-		ver++
 	}
+	if !needsRefresh {
+		s.mu.Unlock()
+		return godeplugin.EventResult{
+			State:       godeplugin.State{StateID: "panel"},
+			OpID:        req.OpID,
+			Refresh:     "none",
+			ViewVersion: ver,
+		}, nil
+	}
+	ver++
 	s.viewVersions[req.ViewID] = ver
 	delete(s.viewDirty, req.ViewID)
 	s.mu.Unlock()
@@ -1116,24 +1448,15 @@ func (s *slackWorkspaceSession) Event(ctx context.Context, req godeplugin.EventR
 	}, nil
 }
 
-func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godeplugin.EventRequest) {
+// handleNativeEvent processes a native surface event and returns true if the
+// view tree should be re-rendered immediately (Refresh: "view"), or false for
+// pure local draft updates (Refresh: "none") that avoid redundant View RPCs.
+func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godeplugin.EventRequest) bool {
 	switch req.NodeID {
 	case "refresh":
 		s.plugin.cache.Clear()
-		s.mu.Lock()
-		activeID := s.activeID
-		threadTS := s.threadTS
-		s.mu.Unlock()
-		s.runAsyncOrSync(ctx, "正在刷新最新 Slack 数据…", activeID, func(bg context.Context) {
-			_ = s.reloadChannelsSync(bg, true)
-			if activeID != "" {
-				_ = s.selectChannelSync(bg, activeID, true)
-				if threadTS != "" {
-					_ = s.openThreadSync(bg, activeID, threadTS, true)
-				}
-			}
-			s.setNotice("已刷新最新 Slack 数据", "ok")
-		})
+		s.triggerRefreshAll(ctx)
+		return true
 
 	case "sb_tabs":
 		var payload struct {
@@ -1157,15 +1480,20 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 			if cached, ok := s.plugin.cache.GetChannels(types); ok {
 				s.applyRawChannels(cached.Channels)
 			} else {
+				// Clear stale channels from the previous tab while loading the new tab.
+				s.mu.Lock()
+				s.rawChannels = nil
+				s.mu.Unlock()
 				lbl := "正在加载频道列表…"
 				if tab == "dms" {
 					lbl = "正在加载私信与群聊列表…"
 				}
-				s.runAsyncOrSync(ctx, lbl, "", func(bg context.Context) {
-					_ = s.reloadChannelsSync(bg, false)
+				s.runAsyncOrSync(ctx, lbl, "", func(bg context.Context, seq uint64) {
+					_ = s.reloadChannelsSync(bg, tab, seq, false)
 				})
 			}
 		}
+		return true
 
 	case "filter_select":
 		var payload struct {
@@ -1178,6 +1506,19 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 			s.filterMode = "default"
 		}
 		s.mu.Unlock()
+		return true
+
+	case "show_hidden_filter":
+		s.mu.Lock()
+		s.filterMode = "hidden"
+		s.mu.Unlock()
+		return true
+
+	case "show_default_filter":
+		s.mu.Lock()
+		s.filterMode = "default"
+		s.mu.Unlock()
+		return true
 
 	case "channel_list":
 		var payload struct {
@@ -1187,6 +1528,7 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 		if chID := s.resolveChannelIDByListItem(payload.ID); chID != "" {
 			s.triggerSelectChannel(ctx, chID, "", false)
 		}
+		return true
 
 	case "hit_list":
 		var payload struct {
@@ -1196,21 +1538,36 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 		if chID, ts := s.resolveHitByListItem(payload.ID); chID != "" {
 			s.triggerSelectChannel(ctx, chID, ts, false)
 		}
+		return true
 
 	case "search_input":
 		var payload struct {
 			Value string `json:"value"`
 		}
 		_ = json.Unmarshal(req.Payload, &payload)
+		q := strings.TrimSpace(payload.Value)
 		s.mu.Lock()
 		s.query = payload.Value
+		alreadySearched := q == s.lastSearchedQuery
 		s.mu.Unlock()
+		// Pressing Enter in search_input fires "change": trigger search immediately
+		// (using cache if identical), while avoiding duplicate calls on click-to-submit.
+		if q != "" && !alreadySearched {
+			s.triggerSearch(ctx, q, false)
+			return true
+		}
+		return false
 
 	case "search_submit":
 		s.mu.Lock()
-		q := s.query
+		q := strings.TrimSpace(s.query)
+		alreadyLoadingSame := s.loading && q != "" && q == s.lastSearchedQuery
 		s.mu.Unlock()
+		if alreadyLoadingSame {
+			return false
+		}
 		s.triggerSearch(ctx, q, true)
+		return true
 
 	case "toggle_pin":
 		s.mu.Lock()
@@ -1223,6 +1580,7 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 				s.setNotice("已取消置顶", "info")
 			}
 		}
+		return true
 
 	case "move_up", "move_down":
 		s.mu.Lock()
@@ -1242,6 +1600,7 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 				s.setNotice("已到达当前列表边界", "info")
 			}
 		}
+		return true
 
 	case "hide_channel":
 		s.mu.Lock()
@@ -1252,11 +1611,14 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 			s.mu.Lock()
 			s.activeID = ""
 			s.messages = nil
+			s.hasMoreMsgs = false
+			s.nextMsgCursor = ""
 			s.threadTS = ""
 			s.threadMessages = nil
 			s.mu.Unlock()
-			s.setNotice("已隐藏该会话（可在左侧筛选「已隐藏会话」中随时恢复）", "ok")
+			s.setNotice("已隐藏该会话（可在左侧「管理已隐藏会话」随时恢复）", "ok")
 		}
+		return true
 
 	case "unhide_channel":
 		s.mu.Lock()
@@ -1266,15 +1628,19 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 			s.plugin.setChannelHidden(chID, false)
 			s.setNotice("已恢复显示该会话", "ok")
 		}
+		return true
 
 	case "close_active":
 		s.mu.Lock()
 		s.activeID = ""
 		s.messages = nil
+		s.hasMoreMsgs = false
+		s.nextMsgCursor = ""
 		s.threadTS = ""
 		s.threadMessages = nil
 		s.mu.Unlock()
 		s.setNotice("已关闭当前会话视图", "info")
+		return true
 
 	case "toggle_noise":
 		if s.plugin.toggleHideJoinNoise() {
@@ -1282,6 +1648,7 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 		} else {
 			s.setNotice("已关闭：显示全部系统加入提示", "info")
 		}
+		return true
 
 	case "load_more":
 		s.mu.Lock()
@@ -1289,20 +1656,28 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 		cursor := s.nextMsgCursor
 		s.mu.Unlock()
 		if chID != "" && cursor != "" {
-			s.runAsyncOrSync(ctx, "正在加载更早的消息…", chID, func(bg context.Context) {
+			s.runAsyncOrSync(ctx, "正在加载更早的消息…", chID, func(bg context.Context, seq uint64) {
 				page, err := s.plugin.cachedReadChannel(bg, chID, cursor, 20, true)
 				if err != nil {
-					s.setError("加载更早消息失败: " + err.Error())
+					if s.isCurrentSeq(seq) {
+						s.setError("加载更早消息失败: " + err.Error())
+					}
+					return
+				}
+				if !s.isCurrentSeq(seq) {
 					return
 				}
 				s.mu.Lock()
-				s.messages = sortMessagesChronologically(append(s.messages, page.Messages...))
-				s.hasMoreMsgs = page.HasMore
-				s.nextMsgCursor = page.NextCursor
-				s.errMsg = ""
+				if strings.EqualFold(s.activeID, chID) {
+					s.messages = dedupeMessagesChronologically(append(s.messages, page.Messages...))
+					s.hasMoreMsgs = page.HasMore
+					s.nextMsgCursor = page.NextCursor
+					s.errMsg = ""
+				}
 				s.mu.Unlock()
 			})
 		}
+		return true
 
 	case "composer_input":
 		var payload struct {
@@ -1312,6 +1687,8 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 		s.mu.Lock()
 		s.draftText = payload.Value
 		s.mu.Unlock()
+		// Pure draft sync: Refresh "none" lets host Resolve() immediately without an extra View RPC.
+		return false
 
 	case "composer_send":
 		s.mu.Lock()
@@ -1323,26 +1700,31 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 		s.mu.Unlock()
 		if chID == "" || text == "" {
 			s.setError("请输入要发送的消息内容")
-			return
+			return true
 		}
-		s.runAsyncOrSync(ctx, "正在发送消息到 Slack…", chID, func(bg context.Context) {
+		s.runAsyncOrSync(ctx, "正在发送消息到 Slack…", chID, func(bg context.Context, seq uint64) {
 			b := s.plugin.getBackend()
 			if b == nil || !b.Configured() {
+				s.restoreDraftOnError(text)
 				s.setError("Slack 尚未配置")
 				return
 			}
 			sent, err := b.SendMessage(bg, chID, "", text)
 			if err != nil {
+				s.restoreDraftOnError(text)
 				s.setError("发送失败: " + err.Error())
 				return
 			}
 			s.plugin.markRecent(chID)
 			s.plugin.cache.InvalidateChannel(chID)
 			s.mu.Lock()
-			s.messages = append(s.messages, sent)
+			if strings.EqualFold(s.activeID, chID) {
+				s.messages = dedupeMessagesChronologically(append(s.messages, sent))
+			}
 			s.mu.Unlock()
 			s.setNotice("消息已发送", "ok")
 		})
+		return true
 
 	case "thread_input":
 		var payload struct {
@@ -1352,6 +1734,7 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 		s.mu.Lock()
 		s.replyDraft = payload.Value
 		s.mu.Unlock()
+		return false
 
 	case "thread_send":
 		s.mu.Lock()
@@ -1364,16 +1747,18 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 		s.mu.Unlock()
 		if chID == "" || ts == "" || text == "" {
 			s.setError("请输入 Thread 回复内容")
-			return
+			return true
 		}
-		s.runAsyncOrSync(ctx, "正在发送 Thread 回复…", chID, func(bg context.Context) {
+		s.runAsyncOrSync(ctx, "正在发送 Thread 回复…", chID, func(bg context.Context, seq uint64) {
 			b := s.plugin.getBackend()
 			if b == nil || !b.Configured() {
+				s.restoreReplyDraftOnError(text)
 				s.setError("Slack 尚未配置")
 				return
 			}
 			sent, err := b.SendMessage(bg, chID, ts, text)
 			if err != nil {
+				s.restoreReplyDraftOnError(text)
 				s.setError("回复失败: " + err.Error())
 				return
 			}
@@ -1381,16 +1766,21 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 			s.plugin.cache.InvalidateThread(chID, ts)
 			s.plugin.cache.InvalidateChannel(chID)
 			s.mu.Lock()
-			s.threadMessages = append(s.threadMessages, sent)
+			if strings.EqualFold(s.activeID, chID) && s.threadTS == ts {
+				s.threadMessages = dedupeMessagesChronologically(append(s.threadMessages, sent))
+			}
 			s.mu.Unlock()
 			s.setNotice("已回复 Thread", "ok")
 		})
+		return true
 
 	case "thread_close":
 		s.mu.Lock()
 		s.threadTS = ""
 		s.threadMessages = nil
+		s.replyDraft = ""
 		s.mu.Unlock()
+		return true
 
 	default:
 		if strings.HasPrefix(req.NodeID, "thread_") {
@@ -1405,11 +1795,12 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 				}
 				s.mu.Unlock()
 				if chID != "" && ts != "" {
-					s.runAsyncOrSync(ctx, "正在拉取 Thread 回复…", chID, func(bg context.Context) {
-						_ = s.openThreadSync(bg, chID, ts, false)
+					s.runAsyncOrSync(ctx, "正在拉取 Thread 回复…", chID, func(bg context.Context, seq uint64) {
+						_ = s.openThreadSync(bg, chID, ts, seq, false)
 					})
 				}
 			}
+			return true
 		} else if strings.HasPrefix(req.NodeID, "hidemsg_") {
 			var idx int
 			if _, err := fmt.Sscanf(req.NodeID, "hidemsg_%d", &idx); err == nil {
@@ -1426,6 +1817,7 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 					s.setNotice("已隐藏该条消息", "info")
 				}
 			}
+			return true
 		} else if strings.HasPrefix(req.NodeID, "pick_") {
 			parts := strings.SplitN(req.NodeID, "_", 3)
 			if len(parts) == 3 {
@@ -1433,8 +1825,26 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 					s.triggerSelectChannel(ctx, chID, "", false)
 				}
 			}
+			return true
 		}
 	}
+	return true
+}
+
+func (s *slackWorkspaceSession) restoreDraftOnError(text string) {
+	s.mu.Lock()
+	if strings.TrimSpace(s.draftText) == "" {
+		s.draftText = text
+	}
+	s.mu.Unlock()
+}
+
+func (s *slackWorkspaceSession) restoreReplyDraftOnError(text string) {
+	s.mu.Lock()
+	if strings.TrimSpace(s.replyDraft) == "" {
+		s.replyDraft = text
+	}
+	s.mu.Unlock()
 }
 
 func (s *slackWorkspaceSession) resolveChannelIDByListItem(itemID string) string {

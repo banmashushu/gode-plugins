@@ -335,7 +335,30 @@ func (b *ClaudeRelayBackend) runToolPrompt(ctx context.Context, prompt string) (
 	out, err := b.executeTurnLocked(ctx, prompt)
 	if err != nil {
 		_ = b.stopLocked()
-		return claudeTurnOutput{}, err
+		// If a previously warm claude subprocess died/idled out between turns
+		// (not due to caller cancellation or an explicit claude error result),
+		// transparently restart once and retry so the user never sees a transient pipe error.
+		if !firstStart && ctx.Err() == nil && !out.IsError {
+			if startErr := b.ensureStartedLocked(); startErr == nil {
+				if b.initWait > 0 {
+					select {
+					case <-time.After(b.initWait):
+					case <-ctx.Done():
+						_ = b.stopLocked()
+						return claudeTurnOutput{}, ctx.Err()
+					}
+				}
+				out, err = b.executeTurnLocked(ctx, prompt)
+				if err != nil {
+					_ = b.stopLocked()
+					return claudeTurnOutput{}, err
+				}
+			} else {
+				return claudeTurnOutput{}, err
+			}
+		} else {
+			return claudeTurnOutput{}, err
+		}
 	}
 
 	// If cold-start beat cloud MCP registration (slackTools == 0 and no tool results),
@@ -387,9 +410,10 @@ func (b *ClaudeRelayBackend) executeTurnLocked(ctx context.Context, prompt strin
 		out claudeTurnOutput
 		err error
 	}
+	scanner := b.stdout
 	ch := make(chan readResult, 1)
 	go func() {
-		ch <- b.readTurnLocked()
+		ch <- readTurnFromScanner(scanner)
 	}()
 
 	select {
@@ -401,13 +425,17 @@ func (b *ClaudeRelayBackend) executeTurnLocked(ctx context.Context, prompt strin
 	}
 }
 
-func (b *ClaudeRelayBackend) readTurnLocked() (res struct {
+func readTurnFromScanner(scanner *bufio.Scanner) (res struct {
 	out claudeTurnOutput
 	err error
 }) {
 	var out claudeTurnOutput
-	for b.stdout.Scan() {
-		line := strings.TrimSpace(b.stdout.Text())
+	if scanner == nil {
+		res.err = errors.New("claude relay stdout not initialized")
+		return res
+	}
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
 		}
@@ -460,7 +488,7 @@ func (b *ClaudeRelayBackend) readTurnLocked() (res struct {
 			return res
 		}
 	}
-	if err := b.stdout.Err(); err != nil {
+	if err := scanner.Err(); err != nil {
 		res.err = fmt.Errorf("claude relay stream error: %w", err)
 		return res
 	}
@@ -535,11 +563,18 @@ func (b *ClaudeRelayBackend) ListChannels(ctx context.Context, types string, cur
 func mergeDMToolResults(results []string) ChannelPage {
 	var recentPage, listPage ChannelPage
 	for _, raw := range results {
-		if strings.Contains(raw, "Search Results") || strings.Contains(raw, "### Result ") {
+		lower := strings.ToLower(raw)
+		if strings.Contains(raw, "Search Results") || strings.Contains(raw, "### Result ") ||
+			strings.Contains(lower, "no messages found") || strings.Contains(lower, "no results found") {
 			searchPage := parseRelaySearch(raw, "is:dm")
-			recentPage = channelsFromRecentDMSearch(searchPage.Hits)
+			if len(searchPage.Hits) > 0 {
+				recentPage = channelsFromRecentDMSearch(searchPage.Hits)
+			}
 		} else {
-			listPage = parseRelayChannels(raw)
+			parsed := parseRelayChannels(raw)
+			if len(parsed.Channels) > 0 || len(listPage.Channels) == 0 {
+				listPage = parsed
+			}
 		}
 	}
 	if len(recentPage.Channels) == 0 {
@@ -554,7 +589,9 @@ func mergeDMToolResults(results []string) ChannelPage {
 	for _, ch := range listPage.Channels {
 		if idx, ok := byIdx[strings.ToLower(ch.ID)]; ok {
 			// Preserve richer member list or kind if recent hit missed it.
-			if merged[idx].Name == merged[idx].ID && ch.Name != "" {
+			if (merged[idx].Name == "" || merged[idx].Name == merged[idx].ID) && ch.Name != "" {
+				merged[idx].Name = ch.Name
+			} else if merged[idx].Kind == "mpim" && ch.Kind == "mpim" && len(ch.Name) > len(merged[idx].Name) && !strings.Contains(merged[idx].Name, ",") {
 				merged[idx].Name = ch.Name
 			}
 			continue
