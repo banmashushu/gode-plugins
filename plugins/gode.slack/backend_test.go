@@ -161,3 +161,23 @@ done
 		t.Fatalf("unexpected relay stats: %+v", b.Stats())
 	}
 }
+
+func TestBuildClaudeEnvRestoresUserAndPath(t *testing.T) {
+	env := buildClaudeEnv([]string{"HOME=/tmp/home", "LANG=en_US.UTF-8"})
+	found := map[string]string{}
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok {
+			found[k] = v
+		}
+	}
+	if found["USER"] == "" {
+		t.Fatalf("expected USER to be restored, env=%v", env)
+	}
+	if found["LOGNAME"] == "" {
+		t.Fatalf("expected LOGNAME to be restored, env=%v", env)
+	}
+	if !strings.Contains(found["PATH"], "/usr/bin") {
+		t.Fatalf("expected PATH with /usr/bin, got %q", found["PATH"])
+	}
+}

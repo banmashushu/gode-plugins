@@ -1,7 +1,7 @@
 {
   "id": "gode.slack",
   "name": "Slack",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "publisher": "banmashushu",
   "description": "在 Gode 浏览 Slack 频道、私信和 Thread 讨论串，支持跨频道搜索、发送回复、一键将讨论发给 AI 排查，并向 Gode 暴露 Slack MCP 工具。默认支持本机 Claude Code 零审批中转，也可切换原生 Slack Token 直连。",
   "category": "collaboration",
@@ -41,7 +41,7 @@
       {
         "id": "slack.explorer",
         "title": "Slack",
-        "icon": "message"
+        "icon": "chat"
       }
     ],
     "panels": [

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -169,6 +170,7 @@ func (b *ClaudeRelayBackend) ensureStartedLocked() error {
 	}
 
 	cmd := exec.Command(b.binPath, args...)
+	cmd.Env = buildClaudeEnv(os.Environ())
 	cmd.Stderr = io.Discard
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -192,6 +194,48 @@ func (b *ClaudeRelayBackend) ensureStartedLocked() error {
 	b.ready = false
 	b.slackCnt = 0
 	return nil
+}
+
+// buildClaudeEnv restores USER, LOGNAME, HOME, and standard PATH entries when
+// the plugin host runs with a minimized environment (e.g. Gode extensionEnvironment),
+// so macOS Claude Code can locate its Keychain OAuth credentials.
+func buildClaudeEnv(base []string) []string {
+	env := make([]string, 0, len(base)+4)
+	hasKey := map[string]bool{}
+	for _, entry := range base {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		upper := strings.ToUpper(k)
+		if upper == "PATH" && !strings.Contains(v, "/usr/bin") {
+			if v == "" {
+				v = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+			} else {
+				v = v + ":/usr/local/bin:/usr/bin:/bin"
+			}
+			entry = k + "=" + v
+		}
+		if strings.TrimSpace(v) != "" {
+			hasKey[upper] = true
+		}
+		env = append(env, entry)
+	}
+	if u, err := user.Current(); err == nil && u != nil {
+		if !hasKey["USER"] && u.Username != "" {
+			env = append(env, "USER="+u.Username)
+		}
+		if !hasKey["LOGNAME"] && u.Username != "" {
+			env = append(env, "LOGNAME="+u.Username)
+		}
+		if !hasKey["HOME"] && u.HomeDir != "" {
+			env = append(env, "HOME="+u.HomeDir)
+		}
+	}
+	if !hasKey["PATH"] {
+		env = append(env, "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+	}
+	return env
 }
 
 // discoverNonSlackMCPDisallows inspects ~/.claude.json (read-only) to build
