@@ -12,8 +12,70 @@
   ],
   "summary": "在 Gode 浏览 Slack 频道、私信和 Thread 讨论串，支持跨频道搜索、发送回复、一键将讨论发给 AI 排查，并向 Gode 暴露 Slack MCP 工具。默认支持本机 Claude Code 零审批中转，也可切换原生 Slack Token 直连。",
   "homepage": "https://github.com/banmashushu/gode-plugins",
-  "latest": "0.1.0",
+  "latest": "0.1.1",
   "versions": [
+    {
+      "version": "0.1.1",
+      "protocolVersion": 1,
+      "permissions": [
+        "network:https://slack.com",
+        "network:https://*.slack.com",
+        "secrets:read-write",
+        "workspace:read",
+        "ai:invoke",
+        "mcp:register",
+        "ui:webview"
+      ],
+      "artifacts": {
+        "darwin-arm64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.1/gode-plugin-slack_0.1.1_darwin-arm64.tar.gz",
+          "sha256": "027dfddba4e896aa7d60dae6204135026027e8cfe20633a4c4798117a103948c",
+          "size": 2893581
+        },
+        "darwin-amd64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.1/gode-plugin-slack_0.1.1_darwin-amd64.tar.gz",
+          "sha256": "d37ed0d528cfa38ad8cd8227a66d2f408ba38d3353064d46219c3c138f2f3229",
+          "size": 3101006
+        },
+        "linux-amd64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.1/gode-plugin-slack_0.1.1_linux-amd64.tar.gz",
+          "sha256": "1ed819859fce877c6e42d734ede55111e814455de5446fa5931cbb60b4ba7d5b",
+          "size": 3056830
+        },
+        "linux-arm64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.1/gode-plugin-slack_0.1.1_linux-arm64.tar.gz",
+          "sha256": "b984a84b03864c69b0ffb62b2d17e4fe6713e7aba3726715a2b95dae26855830",
+          "size": 2792455
+        },
+        "windows-amd64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.1/gode-plugin-slack_0.1.1_windows-amd64.zip",
+          "sha256": "293de67a25d8286e24557855a683881fcf61f1f061a8cae010cda4e77784ea8f",
+          "size": 3116167
+        }
+      },
+      "capabilityProfile": {
+        "providers": [
+          {
+            "point": "panel",
+            "id": "slack_workspace",
+            "alternatives": [
+              [
+                "panel/1",
+                "surface/1",
+                "ui.webview/1"
+              ],
+              [
+                "panel/1",
+                "surface/1",
+                "ui.native/1"
+              ]
+            ]
+          }
+        ],
+        "legacy": true
+      },
+      "minGodeVersion": ">=0.7.20"
+    },
     {
       "version": "0.1.0",
       "protocolVersion": 1,
