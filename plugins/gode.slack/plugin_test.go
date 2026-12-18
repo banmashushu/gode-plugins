@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -258,5 +259,28 @@ func TestSlackWorkspacePanelAllThreeRenderTiers(t *testing.T) {
 	}
 	if err := godeplugin.ValidateSurfaceViewWithCapabilities(clView, "native", classicCaps); err != nil {
 		t.Fatalf("classic native validation failed: %v", err)
+	}
+}
+
+func TestManifestNoDuplicateRenderers(t *testing.T) {
+	raw, err := os.ReadFile("gode-plugin.json")
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	var mf godeplugin.Manifest
+	if err := json.Unmarshal(raw, &mf); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	if mf.Version != pluginVersion {
+		t.Fatalf("manifest version %q != pluginVersion %q", mf.Version, pluginVersion)
+	}
+	for _, panel := range mf.Contributes.Panels {
+		seen := map[string]bool{}
+		for _, r := range panel.Renderers {
+			if seen[r.Kind] {
+				t.Fatalf("panel %q has duplicate renderer kind %q", panel.ID, r.Kind)
+			}
+			seen[r.Kind] = true
+		}
 	}
 }

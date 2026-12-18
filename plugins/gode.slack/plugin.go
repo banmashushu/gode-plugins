@@ -12,7 +12,7 @@ import (
 	"github.com/banmashushu/gode-plugins/pkg/godeplugin"
 )
 
-const pluginVersion = "0.1.0"
+const pluginVersion = "0.1.1"
 
 // SlackPlugin implements godeplugin.Handler and godeplugin.Provider for Slack.
 type SlackPlugin struct {
