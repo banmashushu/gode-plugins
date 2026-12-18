@@ -1,0 +1,163 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSlackTokenBackend(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer xoxp-test-token" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/auth.test":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true, "team": "Acme", "team_id": "T1", "user": "alice", "user_id": "U1",
+			})
+		case "/conversations.list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"channels": []map[string]any{
+					{"id": "C1", "name": "eng-platform", "is_private": false, "topic": map[string]string{"value": "Core eng"}},
+					{"id": "C2", "name": "arch", "is_private": true},
+				},
+				"response_metadata": map[string]string{"next_cursor": "cur-2"},
+			})
+		case "/users.info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"user": map[string]any{
+					"real_name": "Alice Chen",
+					"profile":   map[string]string{"display_name": "Alice"},
+				},
+			})
+		case "/conversations.history":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"messages": []map[string]any{
+					{"ts": "1700000000.000100", "user": "U1", "text": "Fix ENG-99 in pkg/a.go:10", "reply_count": 2},
+				},
+			})
+		case "/conversations.replies":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"messages": []map[string]any{
+					{"ts": "1700000000.000100", "user": "U1", "text": "Parent"},
+					{"ts": "1700000010.000200", "thread_ts": "1700000000.000100", "user": "U1", "text": "Reply 1"},
+				},
+			})
+		case "/search.messages":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"messages": map[string]any{
+					"matches": []map[string]any{
+						{
+							"ts": "1700000000.000100", "user": "U1", "text": "Found ENG-99",
+							"channel": map[string]string{"id": "C1", "name": "eng-platform"},
+						},
+					},
+				},
+			})
+		case "/chat.postMessage":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "channel": "C1", "ts": "1700000099.000300"})
+		case "/reactions.add":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	b := NewSlackTokenBackend("xoxp-test-token", srv.URL)
+	defer b.Close()
+
+	acc, err := b.TestConnection(ctx)
+	if err != nil || acc.Workspace != "Acme" || acc.User != "alice" {
+		t.Fatalf("TestConnection failed: acc=%+v err=%v", acc, err)
+	}
+	chPage, err := b.ListChannels(ctx, "public_channel,private_channel", "", 10)
+	if err != nil || len(chPage.Channels) != 2 || chPage.NextCursor != "cur-2" {
+		t.Fatalf("ListChannels failed: %+v err=%v", chPage, err)
+	}
+	msgPage, err := b.ReadChannel(ctx, "C1", "", 10)
+	if err != nil || len(msgPage.Messages) != 1 || msgPage.Messages[0].Author != "Alice" {
+		t.Fatalf("ReadChannel failed: %+v err=%v", msgPage, err)
+	}
+	thPage, err := b.ReadThread(ctx, "C1", "1700000000.000100", "", 10)
+	if err != nil || len(thPage.Messages) != 2 {
+		t.Fatalf("ReadThread failed: %+v err=%v", thPage, err)
+	}
+	searchPage, err := b.SearchMessages(ctx, "ENG-99", 5)
+	if err != nil || len(searchPage.Hits) != 1 {
+		t.Fatalf("SearchMessages failed: %+v err=%v", searchPage, err)
+	}
+	sent, err := b.SendMessage(ctx, "C1", "", "hello")
+	if err != nil || sent.TS != "1700000099.000300" {
+		t.Fatalf("SendMessage failed: %+v err=%v", sent, err)
+	}
+	if err := b.AddReaction(ctx, "C1", "1700000000.000100", "thumbsup"); err != nil {
+		t.Fatalf("AddReaction failed: %v", err)
+	}
+
+	// Bot token should return a clear error for search.messages.
+	bot := NewSlackTokenBackend("xoxb-bot-token", srv.URL)
+	if _, err := bot.SearchMessages(ctx, "test", 5); err == nil || !strings.Contains(err.Error(), "xoxb-") {
+		t.Fatalf("expected bot search restriction error, got %v", err)
+	}
+}
+
+func TestClaudeRelayBackendStreamJSON(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell helper test runs on Unix")
+	}
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "fake-claude")
+	script := `#!/bin/sh
+turn=0
+while IFS= read -r line; do
+  turn=$((turn + 1))
+  if [ "$turn" -eq 1 ]; then
+    # Simulate cold-start before cloud MCP finishes connecting (slack_tools=0).
+    printf '%s\n' '{"type":"system","subtype":"init","tools":[]}'
+    printf '%s\n' '{"type":"result","is_error":false,"result":"no tools yet","total_cost_usd":0.0001}'
+  else
+    printf '%s\n' '{"type":"system","subtype":"init","tools":["mcp__claude_ai_Slack__slack_list_user_channels"]}'
+    printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","content":[{"type":"text","text":"{\"result\":\"### #general\\n- **ID:** C01\\n- **Type:** Public Channel\\n\"}"}]}]}}'
+    printf '%s\n' '{"type":"result","is_error":false,"result":"OK","total_cost_usd":0.003}'
+  fi
+done
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+
+	b := NewClaudeRelayBackend(fakeBin, "haiku")
+	b.initWait = 0
+	defer b.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	page, err := b.ListChannels(ctx, "public_channel", "", 5)
+	if err != nil {
+		t.Fatalf("ListChannels via fake relay failed: %v", err)
+	}
+	if len(page.Channels) != 1 || page.Channels[0].ID != "C01" || page.Channels[0].Name != "general" {
+		t.Fatalf("unexpected channels from relay: %+v", page.Channels)
+	}
+	if b.Stats().Requests != 1 || b.Stats().LastCostUSD <= 0 {
+		t.Fatalf("unexpected relay stats: %+v", b.Stats())
+	}
+}

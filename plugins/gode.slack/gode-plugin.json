@@ -1,0 +1,179 @@
+{
+  "id": "gode.slack",
+  "name": "Slack",
+  "version": "0.1.0",
+  "publisher": "banmashushu",
+  "description": "在 Gode 浏览 Slack 频道、私信和 Thread 讨论串，支持跨频道搜索、发送回复、一键将讨论发给 AI 排查，并向 Gode 暴露 Slack MCP 工具。默认支持本机 Claude Code 零审批中转，也可切换原生 Slack Token 直连。",
+  "category": "collaboration",
+  "tags": [
+    "slack",
+    "chat",
+    "collaboration",
+    "mcp",
+    "ai"
+  ],
+  "homepage": "https://github.com/banmashushu/gode-plugins",
+  "engines": {
+    "gode": ">=0.7.20",
+    "protocol": 1
+  },
+  "runtime": {
+    "kind": "stdio-rpc",
+    "entry": {
+      "darwin-arm64": "bin/gode-plugin-slack-darwin-arm64",
+      "darwin-amd64": "bin/gode-plugin-slack-darwin-amd64",
+      "linux-amd64": "bin/gode-plugin-slack-linux-amd64",
+      "linux-arm64": "bin/gode-plugin-slack-linux-arm64",
+      "windows-amd64": "bin/gode-plugin-slack-windows-amd64.exe"
+    }
+  },
+  "permissions": [
+    "network:https://slack.com",
+    "network:https://*.slack.com",
+    "secrets:read-write",
+    "workspace:read",
+    "ai:invoke",
+    "mcp:register",
+    "ui:webview"
+  ],
+  "contributes": {
+    "sidebarViews": [
+      {
+        "id": "slack.explorer",
+        "title": "Slack",
+        "icon": "message"
+      }
+    ],
+    "panels": [
+      {
+        "id": "slack_workspace",
+        "title": "Slack 工作台",
+        "location": "tab",
+        "renderers": [
+          {
+            "kind": "webview",
+            "entry": "ui/index.html",
+            "resources": [
+              "ui/slack.css",
+              "ui/slack.js"
+            ]
+          },
+          {
+            "kind": "native",
+            "requires": [
+              "ui.widgets/1"
+            ]
+          },
+          {
+            "kind": "native"
+          }
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "id": "slack.openWorkspace",
+        "title": "Slack: 打开 Slack 工作台",
+        "category": "Slack"
+      },
+      {
+        "id": "slack.searchMessages",
+        "title": "Slack: 搜索消息...",
+        "category": "Slack"
+      },
+      {
+        "id": "slack.sendMessage",
+        "title": "Slack: 发送消息...",
+        "category": "Slack"
+      },
+      {
+        "id": "slack.refreshCache",
+        "title": "Slack: 刷新频道缓存",
+        "category": "Slack"
+      }
+    ],
+    "statusBar": [
+      {
+        "id": "slack.status",
+        "label": "Slack",
+        "alignment": "right"
+      }
+    ],
+    "urlHosts": [
+      "*.slack.com"
+    ],
+    "settingsActions": [
+      {
+        "id": "slack.openWorkspace",
+        "label": "打开 Slack 工作台",
+        "primary": true
+      },
+      {
+        "id": "slack.refreshCache",
+        "label": "刷新缓存"
+      }
+    ],
+    "settingsSchema": [
+      {
+        "key": "backendMode",
+        "label": "连接方式",
+        "type": "enum",
+        "default": "claude_relay",
+        "options": [
+          "claude_relay",
+          "token"
+        ],
+        "description": "默认 claude_relay（复用本机 Claude Code 已授权的 claude.ai Slack，免公司 App 审批）；已有 Slack Token 时可切换为 token 直连"
+      },
+      {
+        "key": "claudeBin",
+        "label": "Claude CLI 路径（可选）",
+        "type": "string",
+        "placeholder": "留空自动探测 claude 或 ~/.local/bin/claude",
+        "description": "本机 Claude Code 可执行文件路径",
+        "showWhen": {
+          "backendMode": "claude_relay"
+        }
+      },
+      {
+        "key": "claudeModel",
+        "label": "中转模型",
+        "type": "enum",
+        "default": "haiku",
+        "options": [
+          "haiku",
+          "sonnet"
+        ],
+        "description": "推荐 haiku：长驻精简进程 + 仅保留 Slack 工具，单次中转约 3~4 秒、成本最低",
+        "showWhen": {
+          "backendMode": "claude_relay"
+        }
+      },
+      {
+        "key": "slackToken",
+        "label": "Slack Token",
+        "type": "secret",
+        "placeholder": "xoxp-... 或 xoxb-...（也支持 $SLACK_USER_TOKEN）",
+        "description": "保存在系统钥匙串；User Token (xoxp-) 支持搜索与私信，Bot Token (xoxb-) 仅限已邀请频道",
+        "showWhen": {
+          "backendMode": "token"
+        },
+        "required": true
+      },
+      {
+        "key": "pinnedChannels",
+        "label": "常用置顶频道（可选）",
+        "type": "string",
+        "placeholder": "例如 engineering-releases, general",
+        "description": "多个频道名称或 ID 用逗号分隔，将优先置顶显示在侧边栏和工作台"
+      },
+      {
+        "key": "cacheTTLSeconds",
+        "label": "本地缓存有效期（秒）",
+        "type": "string",
+        "default": "120",
+        "description": "频道列表、消息和 Thread 在有效期内秒开复用缓存，点击刷新可强制重新拉取"
+      }
+    ]
+  }
+}
