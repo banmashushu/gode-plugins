@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-17T09:19:53Z",
+  "generatedAt": "2026-12-18T07:45:13Z",
   "plugins": [
     {
       "id": "gode.atlassian",
@@ -410,6 +410,93 @@
         }
       ],
       "readmeUrl": "https://raw.githubusercontent.com/banmashushu/gode-plugins/main/plugins/gode.canvas/README.md"
+    },
+    {
+      "id": "gode.slack",
+      "name": "Slack",
+      "publisher": "banmashushu",
+      "category": "collaboration",
+      "tags": [
+        "slack",
+        "chat",
+        "collaboration",
+        "mcp",
+        "ai"
+      ],
+      "summary": "在 Gode 浏览 Slack 频道、私信和 Thread 讨论串，支持跨频道搜索、发送回复、一键将讨论发给 AI 排查，并向 Gode 暴露 Slack MCP 工具。默认支持本机 Claude Code 零审批中转，也可切换原生 Slack Token 直连。",
+      "homepage": "https://github.com/banmashushu/gode-plugins",
+      "latest": "0.1.0",
+      "versions": [
+        {
+          "version": "0.1.0",
+          "protocolVersion": 1,
+          "permissions": [
+            "network:https://slack.com",
+            "network:https://*.slack.com",
+            "secrets:read-write",
+            "workspace:read",
+            "ai:invoke",
+            "mcp:register",
+            "ui:webview"
+          ],
+          "artifacts": {
+            "darwin-arm64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.0/gode-plugin-slack_0.1.0_darwin-arm64.tar.gz",
+              "sha256": "c97ef04db253679c0d7aac701a8fd5b8644412380a16fc48bec5648a7ff72e97",
+              "size": 2893599
+            },
+            "darwin-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.0/gode-plugin-slack_0.1.0_darwin-amd64.tar.gz",
+              "sha256": "0c5a6a356642f63b4ab4d3892f1785d32c00c76e8195616ba0f8ce688702f3f1",
+              "size": 3100959
+            },
+            "linux-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.0/gode-plugin-slack_0.1.0_linux-amd64.tar.gz",
+              "sha256": "884ecabd0a8bcbac3b5e958ba0c3dceba5f2cb7d0db2ae213549f0634aa8d2a1",
+              "size": 3056860
+            },
+            "linux-arm64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.0/gode-plugin-slack_0.1.0_linux-arm64.tar.gz",
+              "sha256": "e9ddf10d9203b140c5237db0b2448612ffae187b948a1d68756151bdd341635c",
+              "size": 2792525
+            },
+            "windows-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.0/gode-plugin-slack_0.1.0_windows-amd64.zip",
+              "sha256": "721b584b34eea28fc441278bf8ad549d9d426f3676bf05218fb4ccd1a36aebc4",
+              "size": 3116189
+            }
+          },
+          "capabilityProfile": {
+            "providers": [
+              {
+                "point": "panel",
+                "id": "slack_workspace",
+                "alternatives": [
+                  [
+                    "panel/1",
+                    "surface/1",
+                    "ui.webview/1"
+                  ],
+                  [
+                    "panel/1",
+                    "surface/1",
+                    "ui.native/1",
+                    "ui.widgets/1"
+                  ],
+                  [
+                    "panel/1",
+                    "surface/1",
+                    "ui.native/1"
+                  ]
+                ]
+              }
+            ],
+            "legacy": true
+          },
+          "minGodeVersion": ">=0.7.20"
+        }
+      ],
+      "readmeUrl": "https://raw.githubusercontent.com/banmashushu/gode-plugins/main/plugins/gode.slack/README.md"
     },
     {
       "id": "gode.spreadsheet",
