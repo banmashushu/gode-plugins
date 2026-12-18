@@ -238,3 +238,26 @@ exit 0
 		t.Fatalf("turn 2 failed to auto-restart after process exit: %+v err=%v", p2, err)
 	}
 }
+
+func TestMergeDMToolResultsMultiPageAndRichNames(t *testing.T) {
+	page1 := `{"results":"# Search Results\n### Result 1 of 2\nChannel: DM (ID: D01)\nParticipants: Shuai Peng (ID: U1), Chuan Zhang (ID: U0)\nFrom: Shuai Peng (ID: U1)\nTime: 2026-12-18 17:45:30 CST\nMessage_TS: 1797587130.000001\nText:\n> latest msg\n---\n### Result 2 of 2\nChannel: DM (ID: D02)\nParticipants: Chuan Zhang (ID: U0), Jimmy Fei (ID: U2)\nFrom: Jimmy Fei (ID: U2)\nTime: 2026-12-18 17:42:55 CST\nMessage_TS: 1797586975.000001\nText:\n> hi\n---\n"}`
+	page2 := `{"results":"# Search Results\n### Result 1 of 1\nChannel: Group DM (ID: C99)\nParticipants: Fengfeng Hu (ID: U3), Joe Ding (ID: U4), Chuan Zhang (ID: U0)\nFrom: Joe Ding (ID: U4)\nTime: 2026-12-18 11:56:51 CST\nMessage_TS: 1797566211.000001\nText:\n> group update\n---\n"}`
+	listRes := `{"result":"### @Edward Tan\n- **ID:** D88\n- **Type:** Direct Message\n\n### @DM with Jimmy Fei 费天翔\n- **ID:** D02\n- **Type:** Direct Message\n"}`
+
+	merged, gotSearch := mergeDMToolResultsWithFlag([]string{page2, listRes, page1})
+	if !gotSearch {
+		t.Fatalf("expected gotSearch=true")
+	}
+	if len(merged.Channels) != 4 {
+		t.Fatalf("expected 4 merged channels, got %d: %+v", len(merged.Channels), merged.Channels)
+	}
+	if merged.Channels[0].ID != "D01" || merged.Channels[1].ID != "D02" || merged.Channels[2].ID != "C99" || merged.Channels[3].ID != "D88" {
+		t.Fatalf("expected newest-first order [D01, D02, C99, D88], got: %+v", merged.Channels)
+	}
+	if merged.Channels[1].Name != "Jimmy Fei 费天翔" {
+		t.Fatalf("expected richer localized name preserved from list, got %q", merged.Channels[1].Name)
+	}
+	if merged.Channels[2].Kind != "mpim" {
+		t.Fatalf("expected C99 kind=mpim, got %q", merged.Channels[2].Kind)
+	}
+}

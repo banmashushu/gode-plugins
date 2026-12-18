@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -521,24 +522,49 @@ func (b *ClaudeRelayBackend) ListChannels(ctx context.Context, types string, cur
 	if limit <= 0 || limit > 100 {
 		limit = 30
 	}
-	// For the DMs tab first page, combine timestamp-sorted recent DM search with
-	// slack_list_user_channels in a single turn so active conversations (e.g. Yu Fu,
-	// Chiyu He, recent group DMs) appear in exact Slack recency order.
+	// For the DMs tab first page, fetch pages 1..7 (up to 140 latest messages) of
+	// channel_types="im,mpim" with after=<6 months ago> and include_bots=false in
+	// parallel alongside slack_list_user_channels. Passing `after` satisfies Slack
+	// MCP's required-filter check without Haiku inventing `keywords: ["*"]`, so
+	// both 1v1 DMs and Group DMs match exact Slack desktop recency order.
 	if cursor == "" && strings.Contains(types, "im") {
-		prompt := fmt.Sprintf(
-			"Execute TWO tool calls in parallel: "+
-				"1) mcp__claude_ai_Slack__slack_search_public_and_private with query=\"is:dm\", sort=\"timestamp\", sort_dir=\"desc\", limit=50, include_context=false; "+
-				"2) mcp__claude_ai_Slack__slack_list_user_channels with types=%q, limit=%d. Reply OK.",
-			types, limit,
-		)
-		out, err := b.runToolPrompt(ctx, prompt)
+		afterDate := time.Now().AddDate(0, -6, 0).Format("2006-01-02")
+		pageCursor := func(p int) string {
+			return base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("CURRENT_PAGE:%d", p)))
+		}
+		var sb strings.Builder
+		sb.WriteString("Call these 8 tools in parallel (do NOT pass keywords):\n")
+		sb.WriteString(fmt.Sprintf("1) mcp__claude_ai_Slack__slack_search_public_and_private(after=%q, channel_types=\"im,mpim\", content_types=\"messages\", sort=\"timestamp\", sort_dir=\"desc\", limit=20, include_bots=false, include_context=false)\n", afterDate))
+		for p := 2; p <= 7; p++ {
+			sb.WriteString(fmt.Sprintf("%d) mcp__claude_ai_Slack__slack_search_public_and_private(after=%q, channel_types=\"im,mpim\", content_types=\"messages\", sort=\"timestamp\", sort_dir=\"desc\", limit=20, include_bots=false, include_context=false, cursor=%q)\n", p, afterDate, pageCursor(p)))
+		}
+		sb.WriteString(fmt.Sprintf("8) mcp__claude_ai_Slack__slack_list_user_channels(types=%q, limit=%d)\nReply OK.", types, limit))
+
+		out, err := b.runToolPrompt(ctx, sb.String())
 		if err != nil {
 			return ChannelPage{}, err
 		}
 		if len(out.ToolResults) == 0 {
 			return ChannelPage{}, errors.New("未收到 Slack 私信结果，请确认本机 Claude 中 claude.ai Slack 已连接")
 		}
-		return mergeDMToolResults(out.ToolResults), nil
+		merged, gotSearch := mergeDMToolResultsWithFlag(out.ToolResults)
+		// Safety net: if Haiku skipped search in the combined turn, run a dedicated
+		// 3-page recent DM search turn so DMs never silently fall back to unsorted ID order.
+		if !gotSearch && ctx.Err() == nil {
+			fallbackPrompt := fmt.Sprintf(
+				"Call these 3 tools in parallel (do NOT pass keywords):\n"+
+					"1) mcp__claude_ai_Slack__slack_search_public_and_private(after=%q, channel_types=\"im,mpim\", content_types=\"messages\", sort=\"timestamp\", sort_dir=\"desc\", limit=20, include_bots=false, include_context=false)\n"+
+					"2) mcp__claude_ai_Slack__slack_search_public_and_private(after=%q, channel_types=\"im,mpim\", content_types=\"messages\", sort=\"timestamp\", sort_dir=\"desc\", limit=20, include_bots=false, include_context=false, cursor=%q)\n"+
+					"3) mcp__claude_ai_Slack__slack_search_public_and_private(after=%q, channel_types=\"im,mpim\", content_types=\"messages\", sort=\"timestamp\", sort_dir=\"desc\", limit=20, include_bots=false, include_context=false, cursor=%q)\n"+
+					"Reply OK.",
+				afterDate, afterDate, pageCursor(2), afterDate, pageCursor(3),
+			)
+			if out2, err2 := b.runToolPrompt(ctx, fallbackPrompt); err2 == nil && len(out2.ToolResults) > 0 {
+				combined := append(append([]string(nil), out.ToolResults...), out2.ToolResults...)
+				merged, _ = mergeDMToolResultsWithFlag(combined)
+			}
+		}
+		return merged, nil
 	}
 
 	var argParts []string
@@ -561,14 +587,22 @@ func (b *ClaudeRelayBackend) ListChannels(ctx context.Context, types string, cur
 }
 
 func mergeDMToolResults(results []string) ChannelPage {
-	var recentPage, listPage ChannelPage
+	page, _ := mergeDMToolResultsWithFlag(results)
+	return page
+}
+
+func mergeDMToolResultsWithFlag(results []string) (ChannelPage, bool) {
+	var allHits []SearchHit
+	var listPage ChannelPage
+	gotSearch := false
 	for _, raw := range results {
 		lower := strings.ToLower(raw)
 		if strings.Contains(raw, "Search Results") || strings.Contains(raw, "### Result ") ||
 			strings.Contains(lower, "no messages found") || strings.Contains(lower, "no results found") {
-			searchPage := parseRelaySearch(raw, "is:dm")
+			gotSearch = true
+			searchPage := parseRelaySearch(raw, "im,mpim")
 			if len(searchPage.Hits) > 0 {
-				recentPage = channelsFromRecentDMSearch(searchPage.Hits)
+				allHits = append(allHits, searchPage.Hits...)
 			}
 		} else {
 			parsed := parseRelayChannels(raw)
@@ -577,8 +611,17 @@ func mergeDMToolResults(results []string) ChannelPage {
 			}
 		}
 	}
+	if len(allHits) == 0 {
+		return listPage, gotSearch
+	}
+	// Sort all hits across parallel pages newest-first so channelsFromRecentDMSearch
+	// keeps the exact latest message timestamp & preview per conversation.
+	sort.SliceStable(allHits, func(i, j int) bool {
+		return compareSlackTS(allHits[i].TS, allHits[j].TS) > 0
+	})
+	recentPage := channelsFromRecentDMSearch(allHits)
 	if len(recentPage.Channels) == 0 {
-		return listPage
+		return listPage, gotSearch
 	}
 	merged := make([]Channel, 0, len(recentPage.Channels)+len(listPage.Channels))
 	byIdx := map[string]int{}
@@ -588,8 +631,12 @@ func mergeDMToolResults(results []string) ChannelPage {
 	}
 	for _, ch := range listPage.Channels {
 		if idx, ok := byIdx[strings.ToLower(ch.ID)]; ok {
-			// Preserve richer member list or kind if recent hit missed it.
+			// Preserve richer display name (e.g. localized full name like "Jimmy Fei 费天翔"
+			// from slack_list_user_channels) while keeping recent LastTS and preview Topic!
 			if (merged[idx].Name == "" || merged[idx].Name == merged[idx].ID) && ch.Name != "" {
+				merged[idx].Name = ch.Name
+			} else if merged[idx].Kind == "im" && ch.Kind == "im" && len(ch.Name) > len(merged[idx].Name) &&
+				strings.HasPrefix(strings.ToLower(ch.Name), strings.ToLower(merged[idx].Name)) {
 				merged[idx].Name = ch.Name
 			} else if merged[idx].Kind == "mpim" && ch.Kind == "mpim" && len(ch.Name) > len(merged[idx].Name) && !strings.Contains(merged[idx].Name, ",") {
 				merged[idx].Name = ch.Name
@@ -603,7 +650,7 @@ func mergeDMToolResults(results []string) ChannelPage {
 		NextCursor: listPage.NextCursor,
 		HasMore:    listPage.HasMore,
 		SelfName:   recentPage.SelfName,
-	}
+	}, true
 }
 
 func (b *ClaudeRelayBackend) ReadChannel(ctx context.Context, channelID string, cursor string, limit int) (MessagePage, error) {
@@ -669,10 +716,10 @@ func (b *ClaudeRelayBackend) SearchMessages(ctx context.Context, query string, l
 	if query == "" {
 		return SearchPage{}, errors.New("搜索关键词不能为空")
 	}
-	if limit <= 0 || limit > 30 {
+	if limit <= 0 || limit > 20 {
 		limit = 15
 	}
-	prompt := fmt.Sprintf("Call mcp__claude_ai_Slack__slack_search_public_and_private with query=%q, limit=%d. Reply OK.", query, limit)
+	prompt := fmt.Sprintf("Call mcp__claude_ai_Slack__slack_search_public_and_private with natural_language_query=%q, content_types=\"messages\", limit=%d. Reply OK.", query, limit)
 	out, err := b.runToolPrompt(ctx, prompt)
 	if err != nil {
 		return SearchPage{}, err
