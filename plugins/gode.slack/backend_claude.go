@@ -36,9 +36,11 @@ type ClaudeRelayBackend struct {
 	ready     bool
 	slackCnt  int
 	closed    bool
-	stats     RelayStats
 	initWait  time.Duration
 	extraArgs []string
+
+	statsMu sync.RWMutex
+	stats   RelayStats
 }
 
 func NewClaudeRelayBackend(binPath, model string) *ClaudeRelayBackend {
@@ -99,8 +101,8 @@ func (b *ClaudeRelayBackend) StatusLabel() string {
 }
 
 func (b *ClaudeRelayBackend) Stats() RelayStats {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.statsMu.RLock()
+	defer b.statsMu.RUnlock()
 	return b.stats
 }
 
@@ -351,9 +353,11 @@ func (b *ClaudeRelayBackend) runToolPrompt(ctx context.Context, prompt string) (
 		}
 	}
 
+	b.statsMu.Lock()
 	b.stats.Requests++
 	b.stats.LastLatency = time.Since(t0)
 	b.stats.LastCostUSD = out.CostUSD
+	b.statsMu.Unlock()
 	if out.SlackTools > 0 {
 		b.ready = true
 		b.slackCnt = out.SlackTools

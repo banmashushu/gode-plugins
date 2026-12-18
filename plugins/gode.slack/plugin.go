@@ -14,7 +14,7 @@ import (
 	"github.com/banmashushu/gode-plugins/pkg/godeplugin"
 )
 
-const pluginVersion = "0.1.5"
+const pluginVersion = "0.1.6"
 
 // SlackPlugin implements godeplugin.Handler, godeplugin.EventHandler, and
 // godeplugin.Provider for Slack.

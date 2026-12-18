@@ -181,3 +181,20 @@ func TestBuildClaudeEnvRestoresUserAndPath(t *testing.T) {
 		t.Fatalf("expected PATH with /usr/bin, got %q", found["PATH"])
 	}
 }
+
+func TestClaudeRelayStatsDoesNotBlockOnInFlightIO(t *testing.T) {
+	b := NewClaudeRelayBackend("/nonexistent", "haiku")
+	// Simulate an in-flight relay turn holding b.mu.
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	done := make(chan RelayStats, 1)
+	go func() {
+		done <- b.Stats()
+	}()
+	select {
+	case <-done:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("Stats() blocked on b.mu while an I/O turn was in flight")
+	}
+}
