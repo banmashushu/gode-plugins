@@ -489,6 +489,26 @@ func (b *ClaudeRelayBackend) ListChannels(ctx context.Context, types string, cur
 	if limit <= 0 || limit > 100 {
 		limit = 30
 	}
+	// For the DMs tab first page, combine timestamp-sorted recent DM search with
+	// slack_list_user_channels in a single turn so active conversations (e.g. Yu Fu,
+	// Chiyu He, recent group DMs) appear in exact Slack recency order.
+	if cursor == "" && strings.Contains(types, "im") {
+		prompt := fmt.Sprintf(
+			"Execute TWO tool calls in parallel: "+
+				"1) mcp__claude_ai_Slack__slack_search_public_and_private with query=\"is:dm\", sort=\"timestamp\", sort_dir=\"desc\", limit=50, include_context=false; "+
+				"2) mcp__claude_ai_Slack__slack_list_user_channels with types=%q, limit=%d. Reply OK.",
+			types, limit,
+		)
+		out, err := b.runToolPrompt(ctx, prompt)
+		if err != nil {
+			return ChannelPage{}, err
+		}
+		if len(out.ToolResults) == 0 {
+			return ChannelPage{}, errors.New("未收到 Slack 私信结果，请确认本机 Claude 中 claude.ai Slack 已连接")
+		}
+		return mergeDMToolResults(out.ToolResults), nil
+	}
+
 	var argParts []string
 	argParts = append(argParts, fmt.Sprintf("limit=%d", limit))
 	if strings.TrimSpace(types) != "" {
@@ -506,6 +526,42 @@ func (b *ClaudeRelayBackend) ListChannels(ctx context.Context, types string, cur
 		return ChannelPage{}, errors.New("未收到 Slack 频道结果，请确认本机 Claude 中 claude.ai Slack 已连接")
 	}
 	return parseRelayChannels(out.ToolResults[len(out.ToolResults)-1]), nil
+}
+
+func mergeDMToolResults(results []string) ChannelPage {
+	var recentPage, listPage ChannelPage
+	for _, raw := range results {
+		if strings.Contains(raw, "Search Results") || strings.Contains(raw, "### Result ") {
+			searchPage := parseRelaySearch(raw, "is:dm")
+			recentPage = channelsFromRecentDMSearch(searchPage.Hits)
+		} else {
+			listPage = parseRelayChannels(raw)
+		}
+	}
+	if len(recentPage.Channels) == 0 {
+		return listPage
+	}
+	merged := make([]Channel, 0, len(recentPage.Channels)+len(listPage.Channels))
+	byIdx := map[string]int{}
+	for _, ch := range recentPage.Channels {
+		byIdx[strings.ToLower(ch.ID)] = len(merged)
+		merged = append(merged, ch)
+	}
+	for _, ch := range listPage.Channels {
+		if idx, ok := byIdx[strings.ToLower(ch.ID)]; ok {
+			// Preserve richer member list or kind if recent hit missed it.
+			if merged[idx].Name == merged[idx].ID && ch.Name != "" {
+				merged[idx].Name = ch.Name
+			}
+			continue
+		}
+		merged = append(merged, ch)
+	}
+	return ChannelPage{
+		Channels:   merged,
+		NextCursor: listPage.NextCursor,
+		HasMore:    listPage.HasMore,
+	}
 }
 
 func (b *ClaudeRelayBackend) ReadChannel(ctx context.Context, channelID string, cursor string, limit int) (MessagePage, error) {

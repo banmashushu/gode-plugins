@@ -34,6 +34,7 @@ type Channel struct {
 	IsArchived bool   `json:"isArchived,omitempty"`
 	NumMembers int    `json:"numMembers,omitempty"`
 	Pinned     bool   `json:"pinned,omitempty"`
+	LastTS     string `json:"lastTs,omitempty"`
 }
 
 // ChannelPage is a paginated list of Slack channels.
@@ -77,16 +78,18 @@ type MessagePage struct {
 
 // SearchHit is one search match returned across channels.
 type SearchHit struct {
-	ChannelID   string `json:"channelId"`
-	ChannelName string `json:"channelName"`
-	TS          string `json:"ts"`
-	ThreadTS    string `json:"threadTs,omitempty"`
-	Author      string `json:"author"`
-	AuthorID    string `json:"authorId,omitempty"`
-	TimeText    string `json:"timeText,omitempty"`
-	Text        string `json:"text"`
-	ReplyCount  int    `json:"replyCount,omitempty"`
-	Permalink   string `json:"permalink,omitempty"`
+	ChannelID    string   `json:"channelId"`
+	ChannelName  string   `json:"channelName"`
+	ChannelKind  string   `json:"channelKind,omitempty"`
+	Participants []string `json:"participants,omitempty"`
+	TS           string   `json:"ts"`
+	ThreadTS     string   `json:"threadTs,omitempty"`
+	Author       string   `json:"author"`
+	AuthorID     string   `json:"authorId,omitempty"`
+	TimeText     string   `json:"timeText,omitempty"`
+	Text         string   `json:"text"`
+	ReplyCount   int      `json:"replyCount,omitempty"`
+	Permalink    string   `json:"permalink,omitempty"`
 }
 
 // SearchPage is a search response across Slack messages.

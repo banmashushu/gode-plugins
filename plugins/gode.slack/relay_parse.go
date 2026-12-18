@@ -16,7 +16,7 @@ var (
 	reMessageHeader   = regexp.MustCompile(`^===\s*(?:Message|Reply|Parent Message)\s+from\s+(.+?)\s+at\s+(.+?)\s*===$`)
 	reAuthorFull      = regexp.MustCompile(`^(.+?)\s*<([^>]+)>\s*\(([A-Za-z0-9]+)\)$`)
 	reAuthorWithID    = regexp.MustCompile(`^(.+?)\s*\(([A-Za-z0-9]+)\)$`)
-	reSearchChannel   = regexp.MustCompile(`^Channel:\s*#?([^\s(]+)\s*\(ID:\s*([A-Za-z0-9]+)\)`)
+	reSearchChannel   = regexp.MustCompile(`^Channel:\s*#?(.+?)\s*\(ID:\s*([A-Za-z0-9]+)\)`)
 	reSearchPermalink = regexp.MustCompile(`\[[^\]]*\]\((https?://[^)]+)\)`)
 	reSlackUserTag    = regexp.MustCompile(`<@([A-Za-z0-9]+)\|([^>]+)>`)
 	reSlackUserBare   = regexp.MustCompile(`<@([A-Za-z0-9]+)>`)
@@ -389,12 +389,25 @@ func parseRelaySearch(payload string, query string) SearchPage {
 			continue
 		}
 		if m := reSearchChannel.FindStringSubmatch(trimmed); len(m) == 3 {
-			cur.ChannelName = m[1]
+			rawName := strings.TrimSpace(m[1])
+			cur.ChannelName = rawName
 			cur.ChannelID = m[2]
+			lowerName := strings.ToLower(rawName)
+			switch {
+			case lowerName == "dm" || strings.HasPrefix(lowerName, "dm with "):
+				cur.ChannelKind = "im"
+			case lowerName == "group dm" || strings.HasPrefix(lowerName, "mpdm-"):
+				cur.ChannelKind = "mpim"
+			default:
+				cur.ChannelKind = "public"
+			}
 			continue
 		}
 		lower := strings.ToLower(trimmed)
 		switch {
+		case strings.HasPrefix(lower, "participants:"):
+			_, val, _ := strings.Cut(trimmed, ":")
+			cur.Participants = parseParticipantNames(val)
 		case strings.HasPrefix(lower, "from:"):
 			_, val, _ := strings.Cut(trimmed, ":")
 			val = strings.ReplaceAll(val, "(ID: ", "(")
@@ -567,6 +580,129 @@ func channelPrefix(kind string) string {
 	default:
 		return "#"
 	}
+}
+
+func parseParticipantNames(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if idx := strings.LastIndex(p, "("); idx > 0 && strings.HasSuffix(p, ")") {
+			p = strings.TrimSpace(p[:idx])
+		}
+		p = strings.TrimPrefix(p, "@")
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// channelsFromRecentDMSearch converts timestamp-sorted DM search hits into a
+// deduplicated ChannelPage ordered by latest message activity (matching Slack desktop).
+func channelsFromRecentDMSearch(hits []SearchHit) ChannelPage {
+	// Detect the current user's display name by finding the participant that appears
+	// across the majority of distinct DM conversations.
+	byChan := map[string][]string{}
+	for _, h := range hits {
+		if h.ChannelID == "" || len(h.Participants) == 0 {
+			continue
+		}
+		if _, exists := byChan[h.ChannelID]; !exists {
+			byChan[h.ChannelID] = h.Participants
+		}
+	}
+	selfName := ""
+	if len(byChan) >= 2 {
+		counts := map[string]int{}
+		for _, ps := range byChan {
+			seen := map[string]bool{}
+			for _, name := range ps {
+				k := strings.ToLower(name)
+				if !seen[k] {
+					seen[k] = true
+					counts[name]++
+				}
+			}
+		}
+		bestCnt := 0
+		for name, cnt := range counts {
+			if cnt > bestCnt && cnt*2 >= len(byChan) {
+				bestCnt = cnt
+				selfName = name
+			}
+		}
+	}
+
+	seen := map[string]bool{}
+	var channels []Channel
+	for _, h := range hits {
+		if h.ChannelID == "" || seen[h.ChannelID] {
+			continue
+		}
+		seen[h.ChannelID] = true
+
+		kind := h.ChannelKind
+		if kind == "" || kind == "public" {
+			if strings.HasPrefix(strings.ToUpper(h.ChannelID), "D") {
+				kind = "im"
+			} else if len(h.Participants) > 2 {
+				kind = "mpim"
+			} else {
+				kind = "im"
+			}
+		}
+
+		name := ""
+		if len(h.Participants) > 0 {
+			var others []string
+			for _, p := range h.Participants {
+				if selfName != "" && strings.EqualFold(p, selfName) {
+					continue
+				}
+				others = append(others, p)
+			}
+			if len(others) == 0 {
+				name = h.Participants[0] + " (我)"
+			} else {
+				name = strings.Join(others, ", ")
+			}
+			if len(others) >= 2 {
+				kind = "mpim"
+			}
+		}
+		if name == "" {
+			name = strings.TrimPrefix(strings.TrimPrefix(h.ChannelName, "DM with "), "dm with ")
+		}
+		if name == "" || strings.EqualFold(name, "dm") || strings.EqualFold(name, "group dm") {
+			if h.Author != "" && !strings.EqualFold(h.Author, selfName) {
+				name = h.Author
+			} else {
+				name = h.ChannelID
+			}
+		}
+
+		preview := truncateRunes(strings.ReplaceAll(h.Text, "\n", " "), 44)
+		topic := preview
+		if h.TimeText != "" && preview != "" {
+			shortTime := h.TimeText
+			if parts := strings.Fields(h.TimeText); len(parts) >= 2 {
+				shortTime = parts[0] + " " + truncateRunes(parts[1], 5)
+				if len(parts[1]) >= 5 {
+					shortTime = parts[0] + " " + parts[1][:5]
+				}
+			}
+			topic = shortTime + " · " + preview
+		}
+		channels = append(channels, Channel{
+			ID:     h.ChannelID,
+			Name:   name,
+			Kind:   kind,
+			Topic:  topic,
+			LastTS: h.TS,
+		})
+	}
+	return ChannelPage{Channels: channels}
 }
 
 func formatGroupDMMembers(raw string) string {

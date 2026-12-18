@@ -14,7 +14,7 @@ import (
 	"github.com/banmashushu/gode-plugins/pkg/godeplugin"
 )
 
-const pluginVersion = "0.1.4"
+const pluginVersion = "0.1.5"
 
 // SlackPlugin implements godeplugin.Handler, godeplugin.EventHandler, and
 // godeplugin.Provider for Slack.
@@ -622,6 +622,15 @@ func (p *SlackPlugin) organizeChannels(page ChannelPage, filterMode string, incl
 		}
 		if hasRA && hasRB && ra != rb {
 			return ra < rb
+		}
+		if a.LastTS != b.LastTS {
+			if a.LastTS == "" {
+				return false
+			}
+			if b.LastTS == "" {
+				return true
+			}
+			return a.LastTS > b.LastTS
 		}
 		if (a.Kind == "im" || a.Kind == "mpim") && (b.Kind == "im" || b.Kind == "mpim") && a.Kind != b.Kind {
 			return a.Kind == "im"

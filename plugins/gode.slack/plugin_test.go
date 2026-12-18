@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/banmashushu/gode-plugins/pkg/godeplugin"
 )
@@ -238,7 +241,7 @@ func TestSlackNativeWorkbenchWidgetsAndFallback(t *testing.T) {
 	// Switch to DMs tab, select D01, send message, hide channel.
 	if _, err := wdSession.Event(ctx, godeplugin.EventRequest{
 		SessionID: "s-wd", ViewID: "v1", OpID: "w1", Type: "select", NodeID: "sb_tabs",
-		Payload: json.RawMessage(`{"value":"dms"}`),
+		Payload: json.RawMessage(`{"id":"dms"}`),
 	}); err != nil {
 		t.Fatalf("switch to dms tab failed: %v", err)
 	}
@@ -321,5 +324,119 @@ func TestManifestPureNativeAndNoDuplicateRenderers(t *testing.T) {
 			}
 			seen[r.Kind] = true
 		}
+	}
+}
+
+func TestServerSurfaceOpenAndFirstViewVersionIsOne(t *testing.T) {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+
+	p := NewSlackPlugin()
+	srv := godeplugin.NewServer(outW, p)
+	if err := srv.RegisterSurface(slackWorkspacePanel, p, godeplugin.SurfaceOptions{
+		Panel: true, Native: true, Widgets: true,
+	}); err != nil {
+		t.Fatalf("RegisterSurface failed: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(ctx, inR)
+		_ = outW.Close()
+	}()
+
+	br := bufio.NewReader(outR)
+	call := func(id int, method string, params any) godeplugin.RPCMessage {
+		t.Helper()
+		rawParams, _ := json.Marshal(params)
+		idRaw, _ := json.Marshal(id)
+		if err := godeplugin.WriteMessage(inW, godeplugin.RPCMessage{
+			JSONRPC: "2.0", ID: idRaw, Method: method, Params: rawParams,
+		}); err != nil {
+			t.Fatalf("write %s: %v", method, err)
+		}
+		for {
+			msgBytes, err := godeplugin.ReadMessage(br)
+			if err != nil {
+				t.Fatalf("read %s: %v", method, err)
+			}
+			var msg godeplugin.RPCMessage
+			if err := json.Unmarshal(msgBytes, &msg); err != nil {
+				t.Fatalf("decode %s: %v", method, err)
+			}
+			// Skip async server notifications (e.g. surface/invalidate).
+			if len(msg.ID) == 0 {
+				continue
+			}
+			if msg.Error != nil {
+				t.Fatalf("%s returned RPC error (%d): %s", method, msg.Error.Code, msg.Error.Message)
+			}
+			return msg
+		}
+	}
+
+	// 1. Initialize with events/1 + ui.widgets/1 enabled (triggers async path in Open).
+	call(1, godeplugin.MethodInitialize, godeplugin.InitParams{
+		ProtocolVersion: 1,
+		HostCapabilities: []string{
+			godeplugin.CapabilitySurface,
+			godeplugin.CapabilityPanel,
+			godeplugin.CapabilityNative,
+			godeplugin.CapabilityWidgets,
+			godeplugin.CapabilityProviders,
+			godeplugin.CapabilityEvents,
+		},
+	})
+	p.SetBackend(newStubBackend())
+
+	// 2. Open panel (launches async initial load which must NOT bump first ViewVersion above 1).
+	caps := godeplugin.CapabilityList{godeplugin.CapabilityNative, godeplugin.CapabilityWidgets}
+	call(2, godeplugin.MethodSurfaceOpen, godeplugin.OpenRequest{
+		SessionID:          "sess-1",
+		ProviderID:         slackWorkspacePanel,
+		Mode:               "panel",
+		Renderer:           "native",
+		RenderCapabilities: &caps,
+	})
+
+	// 3. First surface/view must succeed with ViewVersion == 1.
+	viewMsg := call(3, godeplugin.MethodSurfaceView, godeplugin.ViewRequest{
+		SessionID: "sess-1",
+		ViewID:    "view-1",
+		Revision:  0,
+	})
+	var vr godeplugin.ViewResult
+	if err := json.Unmarshal(viewMsg.Result, &vr); err != nil || vr.ViewVersion != 1 {
+		t.Fatalf("expected ViewVersion=1 on first view, got %+v err=%v", vr, err)
+	}
+
+	// 4. Subsequent event + view must advance cleanly.
+	call(4, godeplugin.MethodSurfaceEvent, godeplugin.EventRequest{
+		SessionID:    "sess-1",
+		ViewID:       "view-1",
+		OpID:         "op-1",
+		BaseRevision: 0,
+		ViewVersion:  vr.ViewVersion,
+		Type:         "select",
+		NodeID:       "sb_tabs",
+		Payload:      json.RawMessage(`{"id":"dms"}`),
+	})
+	viewMsg2 := call(5, godeplugin.MethodSurfaceView, godeplugin.ViewRequest{
+		SessionID: "sess-1",
+		ViewID:    "view-1",
+		Revision:  0,
+	})
+	var vr2 godeplugin.ViewResult
+	if err := json.Unmarshal(viewMsg2.Result, &vr2); err != nil || vr2.ViewVersion < 2 {
+		t.Fatalf("expected ViewVersion>=2 after event, got %+v err=%v", vr2, err)
+	}
+
+	call(6, godeplugin.MethodShutdown, map[string]any{})
+	_ = inW.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("server exited with error: %v", err)
 	}
 }

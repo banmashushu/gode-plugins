@@ -45,7 +45,8 @@ type slackWorkspaceSession struct {
 
 	mu             sync.Mutex
 	closed         bool
-	version        uint64
+	viewVersions   map[string]uint64
+	viewDirty      map[string]bool
 	tab            string
 	filterMode     string
 	query          string
@@ -126,7 +127,7 @@ func (p *SlackPlugin) closeChannelInWorkspaces(channelID string) {
 			s.notice = "已隐藏并关闭该会话"
 			s.noticeTone = "info"
 		}
-		s.version++
+		s.markViewsDirtyLocked()
 		s.mu.Unlock()
 		s.invalidateHost()
 	}
@@ -142,7 +143,7 @@ func (p *SlackPlugin) invalidateWorkspaceSessions() {
 
 	for _, s := range sessions {
 		s.mu.Lock()
-		s.version++
+		s.markViewsDirtyLocked()
 		s.mu.Unlock()
 		s.invalidateHost()
 	}
@@ -158,14 +159,15 @@ func (p *SlackPlugin) Open(ctx context.Context, req godeplugin.OpenRequest, sour
 	}
 
 	s := &slackWorkspaceSession{
-		plugin:      p,
-		id:          req.SessionID,
-		renderer:    req.Renderer,
-		hasWidgets:  slices.Contains(req.EffectiveRenderCapabilities(), godeplugin.CapabilityWidgets),
-		version:     1,
-		tab:         "channels",
-		filterMode:  "default",
-		channelMeta: map[string]Channel{},
+		plugin:       p,
+		id:           req.SessionID,
+		renderer:     req.Renderer,
+		hasWidgets:   slices.Contains(req.EffectiveRenderCapabilities(), godeplugin.CapabilityWidgets),
+		viewVersions: map[string]uint64{},
+		viewDirty:    map[string]bool{},
+		tab:          "channels",
+		filterMode:   "default",
+		channelMeta:  map[string]Channel{},
 	}
 
 	p.workspaceMu.Lock()
@@ -192,7 +194,22 @@ func (s *slackWorkspaceSession) Close(context.Context) error {
 	return nil
 }
 
+func (s *slackWorkspaceSession) markViewsDirtyLocked() {
+	if s.viewDirty == nil {
+		s.viewDirty = map[string]bool{}
+	}
+	for vid := range s.viewVersions {
+		s.viewDirty[vid] = true
+	}
+}
+
 func (s *slackWorkspaceSession) invalidateHost() {
+	s.mu.Lock()
+	hasRendered := len(s.viewVersions) > 0
+	s.mu.Unlock()
+	if !hasRendered {
+		return
+	}
 	s.plugin.mu.RLock()
 	srv := s.plugin.server
 	hasEv := s.plugin.hasEvents
@@ -219,7 +236,7 @@ func (s *slackWorkspaceSession) runAsyncOrSync(ctx context.Context, label string
 		s.pendingID = pendingID
 	}
 	s.errMsg = ""
-	s.version++
+	s.markViewsDirtyLocked()
 	s.mu.Unlock()
 
 	s.invalidateHost()
@@ -239,7 +256,7 @@ func (s *slackWorkspaceSession) runAsyncOrSync(ctx context.Context, label string
 			s.loadingLabel = ""
 			s.pendingID = ""
 		}
-		s.version++
+		s.markViewsDirtyLocked()
 		s.mu.Unlock()
 		s.invalidateHost()
 	}()
@@ -373,7 +390,7 @@ func (s *slackWorkspaceSession) triggerSelectChannel(ctx context.Context, channe
 			if threadTS == "" {
 				_ = s.selectChannelSync(ctx, channelID, false)
 				s.mu.Lock()
-				s.version++
+				s.markViewsDirtyLocked()
 				s.mu.Unlock()
 				s.invalidateHost()
 				return
@@ -382,7 +399,7 @@ func (s *slackWorkspaceSession) triggerSelectChannel(ctx context.Context, channe
 				_ = s.selectChannelSync(ctx, channelID, false)
 				_ = s.openThreadSync(ctx, channelID, threadTS, false)
 				s.mu.Lock()
-				s.version++
+				s.markViewsDirtyLocked()
 				s.mu.Unlock()
 				s.invalidateHost()
 				return
@@ -470,7 +487,7 @@ func (s *slackWorkspaceSession) triggerSearch(ctx context.Context, query string,
 	if query == "" {
 		s.mu.Lock()
 		s.searchHits = nil
-		s.version++
+		s.markViewsDirtyLocked()
 		s.mu.Unlock()
 		s.invalidateHost()
 		return
@@ -557,13 +574,28 @@ func (s *slackWorkspaceSession) snapshotViewModel() slackPanelViewModel {
 	return vm
 }
 
-func (s *slackWorkspaceSession) View(ctx context.Context, _ godeplugin.ViewRequest) (godeplugin.ViewResult, error) {
+func (s *slackWorkspaceSession) View(ctx context.Context, req godeplugin.ViewRequest) (godeplugin.ViewResult, error) {
 	if ctx.Err() != nil {
 		return godeplugin.ViewResult{}, ctx.Err()
 	}
 	vm := s.snapshotViewModel()
 	s.mu.Lock()
-	ver := s.version
+	if s.viewVersions == nil {
+		s.viewVersions = map[string]uint64{}
+	}
+	if s.viewDirty == nil {
+		s.viewDirty = map[string]bool{}
+	}
+	ver := s.viewVersions[req.ViewID]
+	if ver == 0 {
+		// Protocol requires every new ViewID to start at ViewVersion == 1.
+		ver = 1
+		delete(s.viewDirty, req.ViewID)
+	} else if s.viewDirty[req.ViewID] {
+		ver++
+		delete(s.viewDirty, req.ViewID)
+	}
+	s.viewVersions[req.ViewID] = ver
 	draft := s.draftText
 	replyDraft := s.replyDraft
 	s.mu.Unlock()
@@ -1064,8 +1096,17 @@ func (s *slackWorkspaceSession) Event(ctx context.Context, req godeplugin.EventR
 	s.handleNativeEvent(ctx, req)
 
 	s.mu.Lock()
-	s.version++
-	ver := s.version
+	if s.viewVersions == nil {
+		s.viewVersions = map[string]uint64{}
+	}
+	ver := s.viewVersions[req.ViewID]
+	if ver == 0 {
+		ver = 1
+	} else {
+		ver++
+	}
+	s.viewVersions[req.ViewID] = ver
+	delete(s.viewDirty, req.ViewID)
 	s.mu.Unlock()
 	return godeplugin.EventResult{
 		State:       godeplugin.State{StateID: "panel"},
@@ -1096,10 +1137,14 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 
 	case "sb_tabs":
 		var payload struct {
+			ID    string `json:"id"`
 			Value string `json:"value"`
 		}
 		_ = json.Unmarshal(req.Payload, &payload)
-		tab := strings.TrimSpace(payload.Value)
+		tab := strings.TrimSpace(payload.ID)
+		if tab == "" {
+			tab = strings.TrimSpace(payload.Value)
+		}
 		if tab != "channels" && tab != "dms" && tab != "search" {
 			tab = "channels"
 		}

@@ -112,3 +112,22 @@ func TestParseGroupDMMembersAndTrailingReactions(t *testing.T) {
 		t.Fatalf("expected parsed ok_hand reaction, got %+v", m.Reactions)
 	}
 }
+
+func TestChannelsFromRecentDMSearch(t *testing.T) {
+	raw := `{"results":"# Search Results for: is:dm\n\n## Messages (3 results)\n### Result 1 of 3\nChannel: DM (ID: D09BYUXA2AU)\nParticipants: Yu Fu (ID: U0833H8CJJ1), Chuan Zhang (ID: U09AGG12HF1)\nFrom: Chuan Zhang <chuan.zhang@chowbus.com> (ID: U09AGG12HF1)\nTime: 2026-12-18 15:10:02 CST\nMessage_ts: 1797577802.987349\nText: \n> :thankyou:\n\n---\n\n### Result 2 of 3\nChannel: DM (ID: D09BYUXA2AU)\nParticipants: Yu Fu (ID: U0833H8CJJ1), Chuan Zhang (ID: U09AGG12HF1)\nFrom: Yu Fu (ID: U0833H8CJJ1)\nTime: 2026-12-18 15:09:00 CST\nMessage_ts: 1797577740.000001\nText: \n> 搞定了\n\n---\n\n### Result 3 of 3\nChannel: Group DM (ID: C09GROUP1)\nParticipants: Fengfeng Hu (ID: U1), Joe Ding (ID: U2), Chuan Zhang (ID: U09AGG12HF1)\nFrom: Fengfeng Hu (ID: U1)\nTime: 2026-12-18 14:40:00 CST\nMessage_ts: 1797576000.000001\nText: \n> 下午同步一下\n"}`
+
+	sp := parseRelaySearch(raw, "is:dm")
+	page := channelsFromRecentDMSearch(sp.Hits)
+	if len(page.Channels) != 2 {
+		t.Fatalf("expected 2 deduplicated recent DMs, got %d: %+v", len(page.Channels), page.Channels)
+	}
+	if page.Channels[0].ID != "D09BYUXA2AU" || page.Channels[0].Name != "Yu Fu" || page.Channels[0].Kind != "im" {
+		t.Fatalf("unexpected first DM: %+v", page.Channels[0])
+	}
+	if page.Channels[0].LastTS != "1797577802.987349" {
+		t.Fatalf("expected newest LastTS, got %q", page.Channels[0].LastTS)
+	}
+	if page.Channels[1].ID != "C09GROUP1" || page.Channels[1].Name != "Fengfeng Hu, Joe Ding" || page.Channels[1].Kind != "mpim" {
+		t.Fatalf("unexpected group DM: %+v", page.Channels[1])
+	}
+}
