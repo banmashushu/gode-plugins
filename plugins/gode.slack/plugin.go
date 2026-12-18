@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/user"
 	"slices"
 	"sort"
 	"strconv"
@@ -14,7 +15,7 @@ import (
 	"github.com/banmashushu/gode-plugins/pkg/godeplugin"
 )
 
-const pluginVersion = "0.1.7"
+const pluginVersion = "0.1.8"
 
 // SlackPlugin implements godeplugin.Handler, godeplugin.EventHandler, and
 // godeplugin.Provider for Slack.
@@ -38,6 +39,10 @@ type SlackPlugin struct {
 	hideJoinNoise bool
 	cache         *slackCache
 	account       AccountInfo
+	selfName      string
+	selfUserID    string
+	osFullName    string
+	osUsername    string
 	locale        string
 
 	workspaceMu       sync.Mutex
@@ -86,7 +91,7 @@ func (p *SlackPlugin) doSingleflight(ctx context.Context, key string, fn func(co
 }
 
 func NewSlackPlugin() *SlackPlugin {
-	return &SlackPlugin{
+	p := &SlackPlugin{
 		backendMode:   BackendModeClaudeRelay,
 		claudeModel:   "haiku",
 		pinned:        map[string]bool{},
@@ -96,6 +101,122 @@ func NewSlackPlugin() *SlackPlugin {
 		cache:         newSlackCache(120 * time.Second),
 		locale:        "zh-Hans",
 	}
+	if u, err := user.Current(); err == nil && u != nil {
+		p.osFullName = strings.TrimSpace(u.Name)
+		p.osUsername = strings.TrimSpace(u.Username)
+	}
+	return p
+}
+
+func (p *SlackPlugin) rememberSelf(name, userID string) {
+	name = strings.TrimSpace(name)
+	userID = strings.TrimSpace(userID)
+	if name == "" && userID == "" {
+		return
+	}
+	p.mu.Lock()
+	if name != "" && name != "我" && name != "Claude 中转账号" && p.selfName == "" {
+		p.selfName = name
+	}
+	if userID != "" && p.selfUserID == "" {
+		p.selfUserID = userID
+	}
+	p.mu.Unlock()
+}
+
+func normalizePersonToken(s string) string {
+	s = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(s, "@")))
+	var sb strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r > 127 {
+			sb.WriteRune(r)
+		}
+	}
+	return sb.String()
+}
+
+func authorNamesMatch(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	if strings.EqualFold(a, b) {
+		return true
+	}
+	na, nb := normalizePersonToken(a), normalizePersonToken(b)
+	if na == "" || nb == "" {
+		return false
+	}
+	if na == nb {
+		return true
+	}
+	// Handle reversed western/Chinese order, e.g. "zhangchuan" vs "Chuan Zhang".
+	partsA := strings.Fields(strings.ToLower(a))
+	partsB := strings.Fields(strings.ToLower(b))
+	if len(partsA) == 2 && len(partsB) == 1 && (partsA[0]+partsA[1] == nb || partsA[1]+partsA[0] == nb) {
+		return true
+	}
+	if len(partsB) == 2 && len(partsA) == 1 && (partsB[0]+partsB[1] == na || partsB[1]+partsB[0] == na) {
+		return true
+	}
+	return false
+}
+
+func isBotAuthorName(name string) bool {
+	l := strings.ToLower(strings.TrimSpace(name))
+	return l == "" || l == "slack" || l == "slackbot" || strings.HasSuffix(l, "-dot") || strings.HasPrefix(l, "bot ")
+}
+
+// isSelfMessage determines whether msg was sent by the current Slack user so
+// the native workbench can visually distinguish "我" vs "对方".
+func (p *SlackPlugin) isSelfMessage(msg Message, activeCh *Channel) bool {
+	author := strings.TrimSpace(msg.Author)
+	if author == "我" {
+		return true
+	}
+	p.mu.RLock()
+	selfName := p.selfName
+	selfID := p.selfUserID
+	accUser := p.account.User
+	accID := p.account.UserID
+	osFull := p.osFullName
+	osUser := p.osUsername
+	p.mu.RUnlock()
+
+	if msg.AuthorID != "" {
+		if (selfID != "" && strings.EqualFold(msg.AuthorID, selfID)) ||
+			(accID != "" && strings.EqualFold(msg.AuthorID, accID)) {
+			return true
+		}
+	}
+	if selfName != "" && authorNamesMatch(author, selfName) {
+		return true
+	}
+	if accUser != "" && accUser != "Claude 中转账号" && authorNamesMatch(author, accUser) {
+		return true
+	}
+	// Match email local-part against OS username/full name (e.g. chuan.zhang@... vs zhangchuan).
+	if msg.AuthorEmail != "" {
+		local, _, _ := strings.Cut(msg.AuthorEmail, "@")
+		if (osUser != "" && authorNamesMatch(local, osUser)) || (osFull != "" && authorNamesMatch(local, osFull)) {
+			p.rememberSelf(author, msg.AuthorID)
+			return true
+		}
+	}
+	if (osFull != "" && authorNamesMatch(author, osFull)) || (osUser != "" && authorNamesMatch(author, osUser)) {
+		p.rememberSelf(author, msg.AuthorID)
+		return true
+	}
+	// In a 1-on-1 DM, any non-bot author different from the counterparty's DM name is self.
+	if activeCh != nil && activeCh.Kind == "im" && activeCh.Name != "" && !isBotAuthorName(author) {
+		if !authorNamesMatch(author, activeCh.Name) && !strings.Contains(strings.ToLower(activeCh.Name), strings.ToLower(author)) &&
+			!strings.Contains(strings.ToLower(author), strings.ToLower(activeCh.Name)) {
+			p.rememberSelf(author, msg.AuthorID)
+			return true
+		}
+	}
+	return false
 }
 
 func (p *SlackPlugin) SetServer(s *godeplugin.Server) {
@@ -593,6 +714,9 @@ func (p *SlackPlugin) cachedRawListChannels(ctx context.Context, types, cursor s
 				return ChannelPage{}, err
 			}
 			p.cache.PutChannels(cacheKey, page)
+			if page.SelfName != "" {
+				p.rememberSelf(page.SelfName, "")
+			}
 			return page, nil
 		})
 		if err != nil {
@@ -606,6 +730,9 @@ func (p *SlackPlugin) cachedRawListChannels(ctx context.Context, types, cursor s
 	}
 	if cursor == "" {
 		p.cache.PutChannels(cacheKey, page)
+	}
+	if page.SelfName != "" {
+		p.rememberSelf(page.SelfName, "")
 	}
 	return page, nil
 }

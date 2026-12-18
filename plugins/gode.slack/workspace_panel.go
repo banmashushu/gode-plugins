@@ -811,11 +811,11 @@ func filterOptionsForTab(tab string, hiddenCount int) []godeplugin.Option {
 	}
 }
 
-// formatMessagesMarkdown builds a Gode-budget-safe markdown feed (<= maxBytes,
-// <= maxLines, valid UTF-8, no giant pipe tables that could exceed host limits).
-func formatMessagesMarkdown(msgs []Message, maxBytes, maxLines int) string {
-	const maxPerMsgBytes = 3000
-	const maxPerMsgLines = 60
+// formatMessagesMarkdown builds a Gode-budget-safe markdown block (used for
+// thread replies and overflow older-message summaries).
+func formatMessagesMarkdown(msgs []Message, activeCh *Channel, isSelfFn func(Message, *Channel) bool, maxBytes, maxLines int) string {
+	const maxPerMsgBytes = 2400
+	const maxPerMsgLines = 45
 
 	var sb strings.Builder
 	linesUsed := 0
@@ -824,8 +824,11 @@ func formatMessagesMarkdown(msgs []Message, maxBytes, maxLines int) string {
 		if author == "" {
 			author = "Slack"
 		}
-		timeTxt := strings.TrimSpace(strings.ToValidUTF8(m.TimeText, ""))
-		body := sanitizeMessageMarkdownBody(m.Text, maxPerMsgBytes, maxPerMsgLines)
+		if isSelfFn != nil && isSelfFn(m, activeCh) {
+			author = "我 (" + author + ")"
+		}
+		timeTxt := formatCompactMsgTime(m.TimeText, m.TS)
+		body := sanitizeMessageMarkdownBody(renderSlackEmojis(m.Text), maxPerMsgBytes, maxPerMsgLines)
 		if body == "" {
 			body = "_[附件或富文本消息]_"
 		}
@@ -839,7 +842,7 @@ func formatMessagesMarkdown(msgs []Message, maxBytes, maxLines int) string {
 		if len(m.Reactions) > 0 {
 			rs := make([]string, 0, len(m.Reactions))
 			for _, r := range m.Reactions {
-				rs = append(rs, fmt.Sprintf(":%s: %d", r.Name, r.Count))
+				rs = append(rs, formatReactionLabel(r.Name, r.Count))
 			}
 			block.WriteString("\n\n_" + strings.Join(rs, " · ") + "_")
 		}
@@ -884,7 +887,7 @@ func sanitizeMessageMarkdownBody(raw string, maxBytes, maxLines int) string {
 	out := strings.Join(lines, "\n")
 	if len(out) > maxBytes {
 		out = truncateUTF8Bytes(out, maxBytes)
-		truncated = false // truncateUTF8Bytes already adds ellipsis
+		truncated = false
 	}
 	if truncated {
 		out += "\n…（已截断）"
@@ -892,7 +895,131 @@ func sanitizeMessageMarkdownBody(raw string, maxBytes, maxLines int) string {
 	return out
 }
 
-// nativeWidgetsView builds the pure native Gode ui.widgets/1 Slack workbench.
+// buildMessageCard renders one interactive native message card with clear
+// "我" vs "对方/成员" visual distinction, reaction pills, and per-message actions
+// (Thread reply, 1-click emoji reactions, quote-reply, and hide).
+func (s *slackWorkspaceSession) buildMessageCard(m Message, idx int, token string, activeCh *Channel, isThreadTarget bool) godeplugin.Node {
+	isSelf := s.plugin.isSelfMessage(m, activeCh)
+	author := strings.TrimSpace(strings.ToValidUTF8(m.Author, ""))
+	if author == "" {
+		author = "Slack"
+	}
+	timeTxt := formatCompactMsgTime(m.TimeText, m.TS)
+
+	roleText := "对方"
+	roleTone := "muted"
+	headerTone := "default"
+	if isSelf {
+		roleText = "我"
+		roleTone = "accent"
+		headerTone = "accent"
+	} else if activeCh != nil && (activeCh.Kind == "public" || activeCh.Kind == "private" || activeCh.Kind == "mpim") {
+		roleText = "成员"
+	}
+	if !isSelf && isBotAuthorName(author) {
+		roleText = "Bot"
+		roleTone = "success"
+	}
+
+	authorLine := author
+	if timeTxt != "" {
+		authorLine = author + " · " + timeTxt
+	}
+
+	headerChildren := []godeplugin.Node{
+		{ID: "mb_" + token, Type: "badge", Props: godeplugin.NodeProps{Text: roleText, Tone: roleTone}},
+		{ID: "ma_" + token, Type: "text", Props: godeplugin.NodeProps{Text: truncateRunes(authorLine, 48), Tone: headerTone, Grow: 1}},
+	}
+	if m.ReplyCount > 0 {
+		headerChildren = append(headerChildren, godeplugin.Node{
+			ID:    "mr_" + token,
+			Type:  "badge",
+			Props: godeplugin.NodeProps{Text: truncateUTF8Bytes(fmt.Sprintf("🧵 %d", m.ReplyCount), 32), Tone: "accent"},
+		})
+	}
+	if isThreadTarget {
+		headerChildren = append(headerChildren, godeplugin.Node{
+			ID:    "mt_" + token,
+			Type:  "badge",
+			Props: godeplugin.NodeProps{Text: "回复中", Tone: "success"},
+		})
+	}
+
+	body := sanitizeMessageMarkdownBody(renderSlackEmojis(m.Text), 2400, 45)
+	if body == "" {
+		body = "_[附件或富文本消息]_"
+	}
+
+	cardChildren := []godeplugin.Node{
+		{ID: "mh_" + token, Type: "row", Props: godeplugin.NodeProps{Gap: 6}, Children: headerChildren},
+		{ID: "md_" + token, Type: "markdown", Props: godeplugin.NodeProps{Markdown: &godeplugin.MarkdownProps{Text: body}}},
+	}
+
+	if len(m.Reactions) > 0 {
+		reactNodes := make([]godeplugin.Node, 0, min(len(m.Reactions), 8))
+		for ri, r := range m.Reactions {
+			if ri >= 8 {
+				break
+			}
+			rTone := "default"
+			if r.Mine {
+				rTone = "accent"
+			}
+			reactNodes = append(reactNodes, godeplugin.Node{
+				ID:    fmt.Sprintf("mrx_%s_%d", token, ri),
+				Type:  "badge",
+				Props: godeplugin.NodeProps{Text: truncateUTF8Bytes(formatReactionLabel(r.Name, r.Count), 32), Tone: rTone},
+			})
+		}
+		cardChildren = append(cardChildren, godeplugin.Node{
+			ID:       "mrxrow_" + token,
+			Type:     "row",
+			Props:    godeplugin.NodeProps{Gap: 4},
+			Children: reactNodes,
+		})
+	}
+
+	// Per-message interactive controls: Thread, 1-click Reactions, Quote, Hide.
+	actChildren := make([]godeplugin.Node, 0, 6)
+	if m.TS != "" {
+		tsTok := sanitizeSurfaceToken(m.TS)
+		threadLbl := "🧵 回复"
+		if m.ReplyCount > 0 {
+			threadLbl = fmt.Sprintf("🧵 %d 条回复", m.ReplyCount)
+		}
+		actChildren = append(actChildren,
+			godeplugin.Node{ID: "thread_ts_" + tsTok, Type: "button", Props: godeplugin.NodeProps{Text: threadLbl}, Events: []string{"activate"}},
+			godeplugin.Node{ID: "react_thumbsup_" + tsTok, Type: "button", Props: godeplugin.NodeProps{Text: "👍"}, Events: []string{"activate"}},
+			godeplugin.Node{ID: "react_eyes_" + tsTok, Type: "button", Props: godeplugin.NodeProps{Text: "👀"}, Events: []string{"activate"}},
+			godeplugin.Node{ID: "react_check_" + tsTok, Type: "button", Props: godeplugin.NodeProps{Text: "✅"}, Events: []string{"activate"}},
+			godeplugin.Node{ID: "quote_ts_" + tsTok, Type: "button", Props: godeplugin.NodeProps{Text: "💬 引用"}, Events: []string{"activate"}},
+			godeplugin.Node{ID: "hidemsg_ts_" + tsTok, Type: "button", Props: godeplugin.NodeProps{Text: "隐藏"}, Events: []string{"activate"}},
+		)
+	} else {
+		actChildren = append(actChildren,
+			godeplugin.Node{ID: fmt.Sprintf("quote_idx_%d", idx), Type: "button", Props: godeplugin.NodeProps{Text: "💬 引用"}, Events: []string{"activate"}},
+		)
+	}
+	cardChildren = append(cardChildren, godeplugin.Node{
+		ID:       "mact_" + token,
+		Type:     "row",
+		Props:    godeplugin.NodeProps{Gap: 4},
+		Children: actChildren,
+	})
+
+	return godeplugin.Node{
+		ID:       "mcard_" + token,
+		Type:     "card",
+		Props:    godeplugin.NodeProps{Padding: 10, Gap: 6},
+		Children: cardChildren,
+	}
+}
+
+// nativeWidgetsView builds the pure native Gode ui.widgets/1 Slack workbench:
+//   - Left pane: tabs + sort/filter + searchable list + pinned current-channel controls + overview
+//   - Right vertical split:
+//     * Top pane (scrollable): header + progress/notices + interactive per-message cards ("我" vs "对方")
+//     * Bottom pane (always sticky & resizable): active Thread reply card + always-visible composer
 func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft, replyDraft string) *godeplugin.Node {
 	if !vm.Configured {
 		return &godeplugin.Node{
@@ -918,7 +1045,7 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 		selectedTab = "channels"
 	}
 
-	// Left pane: tabs + sort/filter selector + searchable list + quick status card
+	// --- Left pane ---
 	leftChildren := []godeplugin.Node{
 		{
 			ID:   "sb_tabs",
@@ -966,7 +1093,7 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 			hitItems = append(hitItems, godeplugin.ListItem{
 				ID:       hitID,
 				Title:    truncateRunes(title, 30),
-				Subtitle: truncateRunes(strings.ReplaceAll(h.Text, "\n", " "), 20),
+				Subtitle: truncateRunes(strings.ReplaceAll(renderSlackEmojis(h.Text), "\n", " "), 20),
 				Badge:    truncateRunes(h.TimeText, 12),
 				Tone:     "accent",
 			})
@@ -1025,7 +1152,6 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 				badge = "群聊"
 				tone = "muted"
 			}
-			// Keep subtitle ultra-short (timestamp only) so 30px single-line rows never crush Title.
 			listItems = append(listItems, godeplugin.ListItem{
 				ID:       itemID,
 				Title:    title,
@@ -1044,13 +1170,58 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 			Events: []string{"list.select", "list.activate"},
 		})
 
-		// Compact status & quick filter card below the list so the left pane stays informative and balanced.
-		summaryText := fmt.Sprintf("当前显示 %d 个会话", len(listItems))
+		// Always-visible active-conversation management card in the left pane.
+		if vm.ActiveChannel != nil {
+			pinLabel := "★ 置顶"
+			if vm.ActiveChannel.Pinned {
+				pinLabel = "取消置顶"
+			}
+			hideID := "hide_channel"
+			hideLabel := "✕ 隐藏"
+			if vm.FilterMode == "hidden" || s.plugin.isHidden(*vm.ActiveChannel) {
+				hideID = "unhide_channel"
+				hideLabel = "↩ 恢复"
+			}
+			noiseLabel := "过滤加入提示: 开"
+			if !vm.HideJoinNoise {
+				noiseLabel = "过滤加入提示: 关"
+			}
+			leftChildren = append(leftChildren, godeplugin.Node{
+				ID:   "active_ctrl_card",
+				Type: "card",
+				Props: godeplugin.NodeProps{
+					Padding: 10,
+					Gap:     6,
+					Card: &godeplugin.CardProps{
+						Title:    "当前会话管理",
+						Subtitle: truncateUTF8Bytes(formatChannelDisplay(*vm.ActiveChannel), 120),
+					},
+				},
+				Children: []godeplugin.Node{
+					{
+						ID:    "ch_manage_row",
+						Type:  "row",
+						Props: godeplugin.NodeProps{Gap: 5},
+						Children: []godeplugin.Node{
+							{ID: "toggle_pin", Type: "button", Props: godeplugin.NodeProps{Text: pinLabel}, Events: []string{"activate"}},
+							{ID: "move_up", Type: "button", Props: godeplugin.NodeProps{Text: "↑ 上移"}, Events: []string{"activate"}},
+							{ID: "move_down", Type: "button", Props: godeplugin.NodeProps{Text: "↓ 下移"}, Events: []string{"activate"}},
+							{ID: hideID, Type: "button", Props: godeplugin.NodeProps{Text: hideLabel}, Events: []string{"activate"}},
+							{ID: "close_active", Type: "button", Props: godeplugin.NodeProps{Text: "关闭"}, Events: []string{"activate"}},
+							{ID: "toggle_noise", Type: "button", Props: godeplugin.NodeProps{Text: noiseLabel}, Events: []string{"activate"}},
+						},
+					},
+				},
+			})
+		}
+
+		// Overview & hidden-conversations quick jump.
+		summaryText := fmt.Sprintf("显示 %d 个会话", len(listItems))
 		if vm.HiddenCount > 0 {
-			summaryText += fmt.Sprintf(" · 已隐藏 %d 个", vm.HiddenCount)
+			summaryText += fmt.Sprintf(" · 隐藏 %d 个", vm.HiddenCount)
 		}
 		if vm.LastLatencyMs > 0 {
-			summaryText += fmt.Sprintf(" · 延迟 %dms", vm.LastLatencyMs)
+			summaryText += fmt.Sprintf(" · %dms", vm.LastLatencyMs)
 		}
 		statusCardChildren := []godeplugin.Node{
 			{ID: "left_summary_txt", Type: "text", Props: godeplugin.NodeProps{Text: summaryText, Tone: "muted"}},
@@ -1085,16 +1256,16 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 		Children: leftChildren,
 	}
 
-	// Right pane: header + sort/hide toolbar + native progress bar + messages + thread + composer
-	rightChildren := []godeplugin.Node{}
+	// --- Right top pane: scrollable header + interactive message cards ---
+	chatChildren := []godeplugin.Node{}
 	headerTitle := "选择一个 Slack 会话开始聊天"
 	headerSub := ""
 	if vm.ActiveChannel != nil {
 		headerTitle = formatChannelDisplay(*vm.ActiveChannel)
 		if vm.ActiveChannel.Topic != "" {
-			headerSub = truncateRunes(vm.ActiveChannel.Topic, 120)
+			headerSub = truncateRunes(renderSlackEmojis(vm.ActiveChannel.Topic), 120)
 		} else if vm.ActiveChannel.Purpose != "" {
-			headerSub = truncateRunes(vm.ActiveChannel.Purpose, 120)
+			headerSub = truncateRunes(renderSlackEmojis(vm.ActiveChannel.Purpose), 120)
 		} else if vm.LastLatencyMs > 0 {
 			headerSub = fmt.Sprintf("会话 ID: %s · 最近同步 %dms", vm.ActiveChannel.ID, vm.LastLatencyMs)
 		} else {
@@ -1106,50 +1277,19 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 	if badgeText == "" {
 		badgeText = "Slack"
 	}
-	headerRow := []godeplugin.Node{
-		{ID: "ch_title", Type: "text", Props: godeplugin.NodeProps{Text: truncateRunes(headerTitle, 48), Tone: "accent", Grow: 1}},
-		{ID: "mode_badge", Type: "badge", Props: godeplugin.NodeProps{Text: badgeText, Tone: "success"}},
-		{ID: "refresh", Type: "button", Props: godeplugin.NodeProps{Text: "刷新"}, Events: []string{"activate"}},
-	}
-	rightChildren = append(rightChildren, godeplugin.Node{
-		ID:       "right_toolbar",
-		Type:     "row",
-		Props:    godeplugin.NodeProps{Gap: 8},
-		Children: headerRow,
+	chatChildren = append(chatChildren, godeplugin.Node{
+		ID:    "right_toolbar",
+		Type:  "row",
+		Props: godeplugin.NodeProps{Gap: 8},
+		Children: []godeplugin.Node{
+			{ID: "ch_title", Type: "text", Props: godeplugin.NodeProps{Text: truncateRunes(headerTitle, 48), Tone: "accent", Grow: 1}},
+			{ID: "mode_badge", Type: "badge", Props: godeplugin.NodeProps{Text: badgeText, Tone: "success"}},
+			{ID: "refresh", Type: "button", Props: godeplugin.NodeProps{Text: "刷新"}, Events: []string{"activate"}},
+		},
 	})
 
-	if vm.ActiveChannel != nil {
-		pinLabel := "★ 置顶"
-		if vm.ActiveChannel.Pinned {
-			pinLabel = "取消置顶"
-		}
-		hideID := "hide_channel"
-		hideLabel := "✕ 隐藏会话"
-		if vm.FilterMode == "hidden" || s.plugin.isHidden(*vm.ActiveChannel) {
-			hideID = "unhide_channel"
-			hideLabel = "↩ 恢复显示"
-		}
-		noiseLabel := "已隐藏加入提示"
-		if !vm.HideJoinNoise {
-			noiseLabel = "隐藏加入提示"
-		}
-		rightChildren = append(rightChildren, godeplugin.Node{
-			ID:    "ch_manage_row",
-			Type:  "row",
-			Props: godeplugin.NodeProps{Gap: 6},
-			Children: []godeplugin.Node{
-				{ID: "toggle_pin", Type: "button", Props: godeplugin.NodeProps{Text: pinLabel}, Events: []string{"activate"}},
-				{ID: "move_up", Type: "button", Props: godeplugin.NodeProps{Text: "↑ 上移"}, Events: []string{"activate"}},
-				{ID: "move_down", Type: "button", Props: godeplugin.NodeProps{Text: "↓ 下移"}, Events: []string{"activate"}},
-				{ID: hideID, Type: "button", Props: godeplugin.NodeProps{Text: hideLabel}, Events: []string{"activate"}},
-				{ID: "close_active", Type: "button", Props: godeplugin.NodeProps{Text: "关闭视图"}, Events: []string{"activate"}},
-				{ID: "toggle_noise", Type: "button", Props: godeplugin.NodeProps{Text: noiseLabel}, Events: []string{"activate"}},
-			},
-		})
-	}
-
 	if headerSub != "" {
-		rightChildren = append(rightChildren, godeplugin.Node{
+		chatChildren = append(chatChildren, godeplugin.Node{
 			ID:    "ch_sub",
 			Type:  "text",
 			Props: godeplugin.NodeProps{Text: headerSub, Tone: "muted"},
@@ -1160,14 +1300,14 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 		if lbl == "" {
 			lbl = "正在拉取 Slack 数据…"
 		}
-		rightChildren = append(rightChildren, godeplugin.Node{
+		chatChildren = append(chatChildren, godeplugin.Node{
 			ID:    "loading_progress",
 			Type:  "progress",
 			Props: godeplugin.NodeProps{Tone: "accent", Progress: &godeplugin.ProgressProps{Indeterminate: true, Label: truncateUTF8Bytes(lbl, 220)}},
 		})
 	}
 	if vm.Error != "" {
-		rightChildren = append(rightChildren, godeplugin.Node{
+		chatChildren = append(chatChildren, godeplugin.Node{
 			ID:    "err_text",
 			Type:  "text",
 			Props: godeplugin.NodeProps{Text: truncateRunes(vm.Error, 300), Tone: "error"},
@@ -1178,28 +1318,28 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 		if vm.NoticeTone == "ok" {
 			tone = "success"
 		}
-		rightChildren = append(rightChildren, godeplugin.Node{
+		chatChildren = append(chatChildren, godeplugin.Node{
 			ID:    "notice_text",
 			Type:  "text",
 			Props: godeplugin.NodeProps{Text: truncateRunes(vm.Notice, 200), Tone: tone},
 		})
 	}
 
-	rightChildren = append(rightChildren, godeplugin.Node{
+	chatChildren = append(chatChildren, godeplugin.Node{
 		ID:    "hdr_divider",
 		Type:  "divider",
 		Props: godeplugin.NodeProps{Divider: &godeplugin.DividerProps{Direction: "horizontal"}},
 	})
 
 	if vm.ActiveChannel == nil {
-		rightChildren = append(rightChildren, godeplugin.Node{
+		chatChildren = append(chatChildren, godeplugin.Node{
 			ID:    "empty_msgs",
 			Type:  "text",
-			Props: godeplugin.NodeProps{Text: "从左侧选择一个频道或私信即可直接聊天；不想看的群聊可点「✕ 隐藏会话」关掉。", Tone: "muted"},
+			Props: godeplugin.NodeProps{Text: "从左侧选择一个频道或私信即可直接聊天；每条消息均支持 Thread 回复、点赞回应、引用与单独隐藏。", Tone: "muted"},
 		})
 	} else {
 		if vm.HasMoreMsgs {
-			rightChildren = append(rightChildren, godeplugin.Node{
+			chatChildren = append(chatChildren, godeplugin.Node{
 				ID:     "load_more",
 				Type:   "button",
 				Props:  godeplugin.NodeProps{Text: "↑ 加载更早消息"},
@@ -1211,91 +1351,79 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 			if vm.Loading {
 				emptyText = "正在拉取该会话的消息记录…"
 			}
-			rightChildren = append(rightChildren, godeplugin.Node{
+			chatChildren = append(chatChildren, godeplugin.Node{
 				ID:    "empty_channel_msgs",
 				Type:  "text",
 				Props: godeplugin.NodeProps{Text: emptyText, Tone: "muted"},
 			})
 		} else {
-			// Always show the NEWEST messages (up to 60) so loading older pages or sending
-			// a new message NEVER truncates off the latest conversation.
-			const maxDisplayMsgs = 60
-			displayOffset := 0
-			displayMsgs := vm.Messages
-			if len(vm.Messages) > maxDisplayMsgs {
-				displayOffset = len(vm.Messages) - maxDisplayMsgs
-				displayMsgs = vm.Messages[displayOffset:]
+			// Render up to the newest 30 messages as individual interactive cards,
+			// and summarize any earlier loaded messages in a compact top card so
+			// total node count stays safely under MaxViewNodes (2000).
+			const maxInteractiveCards = 30
+			cardStart := 0
+			if len(vm.Messages) > maxInteractiveCards {
+				cardStart = len(vm.Messages) - maxInteractiveCards
+				older := vm.Messages[:cardStart]
+				olderMD := formatMessagesMarkdown(older, vm.ActiveChannel, s.plugin.isSelfMessage, 50<<10, 500)
+				chatChildren = append(chatChildren, godeplugin.Node{
+					ID:    "older_msgs_card",
+					Type:  "card",
+					Props: godeplugin.NodeProps{Padding: 10, Gap: 6, Card: &godeplugin.CardProps{Title: fmt.Sprintf("更早历史消息（%d 条）", len(older))}},
+					Children: []godeplugin.Node{
+						{ID: "older_msgs_md", Type: "markdown", Props: godeplugin.NodeProps{Markdown: &godeplugin.MarkdownProps{Text: olderMD}}},
+					},
+				})
 			}
-			feedTitle := fmt.Sprintf("聊天记录（%d 条 · 从旧到新）", len(displayMsgs))
-			if displayOffset > 0 {
-				feedTitle = fmt.Sprintf("聊天记录（最近 %d / 共 %d 条 · 从旧到新）", len(displayMsgs), len(vm.Messages))
-			}
-			mdText := formatMessagesMarkdown(displayMsgs, 140<<10, 1400)
-			rightChildren = append(rightChildren, godeplugin.Node{
-				ID:    "feed_card",
-				Type:  "card",
-				Props: godeplugin.NodeProps{Card: &godeplugin.CardProps{Title: truncateUTF8Bytes(feedTitle, 400)}},
-				Children: []godeplugin.Node{
-					{ID: "feed_md", Type: "markdown", Props: godeplugin.NodeProps{Markdown: &godeplugin.MarkdownProps{Text: mdText}}},
-				},
-			})
-
-			// Quick action buttons for recent messages with Threads or hiding the latest message.
-			msgBtns := []godeplugin.Node{}
-			startIdx := 0
-			if len(vm.Messages) > 8 {
-				startIdx = len(vm.Messages) - 8
-			}
-			for i := startIdx; i < len(vm.Messages) && len(msgBtns) < 4; i++ {
+			seenTokens := map[string]bool{}
+			for i := cardStart; i < len(vm.Messages); i++ {
 				m := vm.Messages[i]
-				if m.TS == "" {
-					continue
+				tok := fmt.Sprintf("i%d", i)
+				if m.TS != "" {
+					cand := sanitizeSurfaceToken(m.TS)
+					if !seenTokens[cand] {
+						tok = cand
+					}
 				}
-				if m.ReplyCount > 0 {
-					msgBtns = append(msgBtns, godeplugin.Node{
-						ID:     fmt.Sprintf("thread_%d", i),
-						Type:   "button",
-						Props:  godeplugin.NodeProps{Text: fmt.Sprintf("🧵 %s (%d)", truncateRunes(m.Author, 10), m.ReplyCount)},
-						Events: []string{"activate"},
-					})
-				}
-			}
-			lastIdx := len(vm.Messages) - 1
-			if lastIdx >= 0 && vm.Messages[lastIdx].TS != "" {
-				if vm.Messages[lastIdx].ReplyCount == 0 {
-					msgBtns = append(msgBtns, godeplugin.Node{
-						ID:     fmt.Sprintf("thread_%d", lastIdx),
-						Type:   "button",
-						Props:  godeplugin.NodeProps{Text: "🧵 回复最新消息 Thread"},
-						Events: []string{"activate"},
-					})
-				}
-				msgBtns = append(msgBtns, godeplugin.Node{
-					ID:     fmt.Sprintf("hidemsg_%d", lastIdx),
-					Type:   "button",
-					Props:  godeplugin.NodeProps{Text: "隐藏最新条"},
-					Events: []string{"activate"},
-				})
-			}
-			if len(msgBtns) > 0 {
-				rightChildren = append(rightChildren, godeplugin.Node{
-					ID:       "thread_btn_row",
-					Type:     "row",
-					Props:    godeplugin.NodeProps{Gap: 6},
-					Children: msgBtns,
-				})
+				seenTokens[tok] = true
+				isThreadTarget := vm.ThreadTS != "" && m.TS == vm.ThreadTS
+				chatChildren = append(chatChildren, s.buildMessageCard(m, i, tok, vm.ActiveChannel, isThreadTarget))
 			}
 		}
+	}
 
+	chatPane := godeplugin.Node{
+		ID:       "chat_pane",
+		Type:     "column",
+		Props:    godeplugin.NodeProps{Padding: 10, Gap: 8},
+		Children: chatChildren,
+	}
+
+	// --- Right bottom pane: ALWAYS STICKY composer + optional active Thread drawer ---
+	composerChildren := []godeplugin.Node{}
+	if vm.ActiveChannel == nil {
+		composerChildren = append(composerChildren, godeplugin.Node{
+			ID:    "composer_hint",
+			Type:  "text",
+			Props: godeplugin.NodeProps{Text: "选择会话后即可在此直接发送消息或回复 Thread。", Tone: "muted"},
+		})
+	} else {
 		if vm.ThreadTS != "" {
-			tmd := formatMessagesMarkdown(vm.ThreadMessages, 60<<10, 600)
+			tmd := formatMessagesMarkdown(vm.ThreadMessages, vm.ActiveChannel, s.plugin.isSelfMessage, 50<<10, 500)
 			if tmd == "" {
 				tmd = "_正在加载 Thread 或暂无回复…_"
 			}
-			rightChildren = append(rightChildren, godeplugin.Node{
-				ID:    "thread_card",
-				Type:  "card",
-				Props: godeplugin.NodeProps{Card: &godeplugin.CardProps{Title: truncateUTF8Bytes(fmt.Sprintf("Thread 讨论串（%d 条）", len(vm.ThreadMessages)), 400), Subtitle: truncateUTF8Bytes(vm.ThreadTS, 400)}},
+			composerChildren = append(composerChildren, godeplugin.Node{
+				ID:   "thread_card",
+				Type: "card",
+				Props: godeplugin.NodeProps{
+					Padding: 10,
+					Gap:     6,
+					Card: &godeplugin.CardProps{
+						Title:    truncateUTF8Bytes(fmt.Sprintf("🧵 Thread 讨论串（%d 条）", len(vm.ThreadMessages)), 400),
+						Subtitle: truncateUTF8Bytes(vm.ThreadTS, 400),
+					},
+				},
 				Children: []godeplugin.Node{
 					{ID: "thread_md", Type: "markdown", Props: godeplugin.NodeProps{Markdown: &godeplugin.MarkdownProps{Text: tmd}}},
 					{
@@ -1304,7 +1432,7 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 						Props: godeplugin.NodeProps{Gap: 6},
 						Children: []godeplugin.Node{
 							{ID: "thread_input", Type: "input", Props: godeplugin.NodeProps{Value: replyDraft, Placeholder: "回复此 Thread…", Grow: 1}, Events: []string{"change"}},
-							{ID: "thread_send", Type: "button", Props: godeplugin.NodeProps{Text: "回复"}, Events: []string{"activate"}},
+							{ID: "thread_send", Type: "button", Props: godeplugin.NodeProps{Text: "回复 Thread"}, Events: []string{"activate"}},
 							{ID: "thread_close", Type: "button", Props: godeplugin.NodeProps{Text: "关闭 Thread"}, Events: []string{"activate"}},
 						},
 					},
@@ -1312,22 +1440,61 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 			})
 		}
 
-		rightChildren = append(rightChildren, godeplugin.Node{
-			ID:    "composer_row",
-			Type:  "row",
-			Props: godeplugin.NodeProps{Gap: 6},
-			Children: []godeplugin.Node{
-				{ID: "composer_input", Type: "input", Props: godeplugin.NodeProps{Value: draft, Placeholder: "发送消息到 " + truncateRunes(formatChannelDisplay(*vm.ActiveChannel), 24) + "…", Grow: 1}, Events: []string{"change"}},
-				{ID: "composer_send", Type: "button", Props: godeplugin.NodeProps{Text: "发送"}, Events: []string{"activate"}},
-			},
+		metaRowChildren := []godeplugin.Node{
+			{ID: "composer_target", Type: "text", Props: godeplugin.NodeProps{Text: "发送到 " + truncateRunes(formatChannelDisplay(*vm.ActiveChannel), 32), Tone: "muted", Grow: 1}},
+		}
+		if strings.TrimSpace(draft) != "" {
+			metaRowChildren = append(metaRowChildren, godeplugin.Node{
+				ID: "clear_draft", Type: "button", Props: godeplugin.NodeProps{Text: "清空草稿"}, Events: []string{"activate"},
+			})
+		}
+		metaRowChildren = append(metaRowChildren, godeplugin.Node{
+			ID: "refresh_bottom", Type: "button", Props: godeplugin.NodeProps{Text: "↻ 拉取最新"}, Events: []string{"activate"},
 		})
+		composerChildren = append(composerChildren,
+			godeplugin.Node{
+				ID:       "composer_meta_row",
+				Type:     "row",
+				Props:    godeplugin.NodeProps{Gap: 6},
+				Children: metaRowChildren,
+			},
+			godeplugin.Node{
+				ID:    "composer_row",
+				Type:  "row",
+				Props: godeplugin.NodeProps{Gap: 6},
+				Children: []godeplugin.Node{
+					{ID: "composer_input", Type: "input", Props: godeplugin.NodeProps{Value: draft, Placeholder: "输入消息，点「发送」发出（可点上方消息「💬 引用」）…", Grow: 1}, Events: []string{"change"}},
+					{ID: "composer_send", Type: "button", Props: godeplugin.NodeProps{Text: "发送"}, Events: []string{"activate"}},
+				},
+			},
+		)
 	}
 
-	rightPane := godeplugin.Node{
-		ID:       "right_pane",
+	composerPane := godeplugin.Node{
+		ID:       "composer_pane",
 		Type:     "column",
-		Props:    godeplugin.NodeProps{Padding: 10, Gap: 10},
-		Children: rightChildren,
+		Props:    godeplugin.NodeProps{Padding: 8, Gap: 6},
+		Children: composerChildren,
+	}
+
+	splitRatio := float32(0.80)
+	minBottom := float32(108)
+	if vm.ThreadTS != "" {
+		splitRatio = 0.58
+		minBottom = 180
+	}
+	rightSplit := godeplugin.Node{
+		ID:   "right_split",
+		Type: "split",
+		Props: godeplugin.NodeProps{
+			Split: &godeplugin.SplitProps{
+				Direction: "vertical",
+				Ratio:     splitRatio,
+				MinFirst:  200,
+				MinSecond: minBottom,
+			},
+		},
+		Children: []godeplugin.Node{chatPane, composerPane},
 	}
 
 	return &godeplugin.Node{
@@ -1336,12 +1503,12 @@ func (s *slackWorkspaceSession) nativeWidgetsView(vm slackPanelViewModel, draft,
 		Props: godeplugin.NodeProps{
 			Split: &godeplugin.SplitProps{
 				Direction: "horizontal",
-				Ratio:     0.30,
+				Ratio:     0.28,
 				MinFirst:  240,
-				MinSecond: 400,
+				MinSecond: 420,
 			},
 		},
-		Children: []godeplugin.Node{leftPane, rightPane},
+		Children: []godeplugin.Node{leftPane, rightSplit},
 	}
 }
 
@@ -1386,10 +1553,14 @@ func (s *slackWorkspaceSession) nativeClassicView(vm slackPanelViewModel, draft 
 			start = len(vm.Messages) - 12
 		}
 		for i, m := range vm.Messages[start:] {
+			prefix := m.Author
+			if s.plugin.isSelfMessage(m, vm.ActiveChannel) {
+				prefix = "我(" + m.Author + ")"
+			}
 			children = append(children, godeplugin.Node{
 				ID:    fmt.Sprintf("msg_%d", i),
 				Type:  "text",
-				Props: godeplugin.NodeProps{Text: fmt.Sprintf("[%s] %s: %s", m.TimeText, m.Author, truncateRunes(m.Text, 300))},
+				Props: godeplugin.NodeProps{Text: fmt.Sprintf("[%s] %s: %s", formatCompactMsgTime(m.TimeText, m.TS), prefix, truncateRunes(renderSlackEmojis(m.Text), 300))},
 			})
 		}
 		children = append(children, godeplugin.Node{
@@ -1453,7 +1624,7 @@ func (s *slackWorkspaceSession) Event(ctx context.Context, req godeplugin.EventR
 // pure local draft updates (Refresh: "none") that avoid redundant View RPCs.
 func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godeplugin.EventRequest) bool {
 	switch req.NodeID {
-	case "refresh":
+	case "refresh", "refresh_bottom":
 		s.plugin.cache.Clear()
 		s.triggerRefreshAll(ctx)
 		return true
@@ -1480,7 +1651,6 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 			if cached, ok := s.plugin.cache.GetChannels(types); ok {
 				s.applyRawChannels(cached.Channels)
 			} else {
-				// Clear stale channels from the previous tab while loading the new tab.
 				s.mu.Lock()
 				s.rawChannels = nil
 				s.mu.Unlock()
@@ -1550,8 +1720,6 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 		s.query = payload.Value
 		alreadySearched := q == s.lastSearchedQuery
 		s.mu.Unlock()
-		// Pressing Enter in search_input fires "change": trigger search immediately
-		// (using cache if identical), while avoiding duplicate calls on click-to-submit.
 		if q != "" && !alreadySearched {
 			s.triggerSearch(ctx, q, false)
 			return true
@@ -1679,6 +1847,12 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 		}
 		return true
 
+	case "clear_draft":
+		s.mu.Lock()
+		s.draftText = ""
+		s.mu.Unlock()
+		return true
+
 	case "composer_input":
 		var payload struct {
 			Value string `json:"value"`
@@ -1687,7 +1861,6 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 		s.mu.Lock()
 		s.draftText = payload.Value
 		s.mu.Unlock()
-		// Pure draft sync: Refresh "none" lets host Resolve() immediately without an extra View RPC.
 		return false
 
 	case "composer_send":
@@ -1768,6 +1941,12 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 			s.mu.Lock()
 			if strings.EqualFold(s.activeID, chID) && s.threadTS == ts {
 				s.threadMessages = dedupeMessagesChronologically(append(s.threadMessages, sent))
+				for i := range s.messages {
+					if s.messages[i].TS == ts {
+						s.messages[i].ReplyCount++
+						break
+					}
+				}
 			}
 			s.mu.Unlock()
 			s.setNotice("已回复 Thread", "ok")
@@ -1783,7 +1962,21 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 		return true
 
 	default:
-		if strings.HasPrefix(req.NodeID, "thread_") {
+		switch {
+		case strings.HasPrefix(req.NodeID, "thread_ts_"):
+			tsTok := strings.TrimPrefix(req.NodeID, "thread_ts_")
+			s.mu.Lock()
+			chID := s.activeID
+			ts := s.resolveMessageTSLocked(tsTok)
+			s.mu.Unlock()
+			if chID != "" && ts != "" {
+				s.runAsyncOrSync(ctx, "正在拉取 Thread 回复…", chID, func(bg context.Context, seq uint64) {
+					_ = s.openThreadSync(bg, chID, ts, seq, false)
+				})
+			}
+			return true
+
+		case strings.HasPrefix(req.NodeID, "thread_"):
 			var idx int
 			if _, err := fmt.Sscanf(req.NodeID, "thread_%d", &idx); err == nil {
 				s.mu.Lock()
@@ -1801,7 +1994,56 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 				}
 			}
 			return true
-		} else if strings.HasPrefix(req.NodeID, "hidemsg_") {
+
+		case strings.HasPrefix(req.NodeID, "react_thumbsup_"),
+			strings.HasPrefix(req.NodeID, "react_eyes_"),
+			strings.HasPrefix(req.NodeID, "react_check_"):
+			emoji, tsTok := parseReactionButtonID(req.NodeID)
+			s.mu.Lock()
+			chID := s.activeID
+			ts := s.resolveMessageTSLocked(tsTok)
+			s.mu.Unlock()
+			if chID != "" && ts != "" && emoji != "" {
+				s.triggerAddReaction(ctx, chID, ts, emoji)
+			}
+			return true
+
+		case strings.HasPrefix(req.NodeID, "quote_ts_"):
+			tsTok := strings.TrimPrefix(req.NodeID, "quote_ts_")
+			s.mu.Lock()
+			if msg, ok := s.findMessageByTokenLocked(tsTok); ok {
+				s.appendQuoteToDraftLocked(msg)
+			}
+			s.mu.Unlock()
+			s.setNotice("已将引用内容填入底部输入框", "info")
+			return true
+
+		case strings.HasPrefix(req.NodeID, "quote_idx_"):
+			var idx int
+			if _, err := fmt.Sscanf(req.NodeID, "quote_idx_%d", &idx); err == nil {
+				s.mu.Lock()
+				visMsgs := s.plugin.filterVisibleMessages(s.activeID, s.messages)
+				if idx >= 0 && idx < len(visMsgs) {
+					s.appendQuoteToDraftLocked(visMsgs[idx])
+				}
+				s.mu.Unlock()
+				s.setNotice("已将引用内容填入底部输入框", "info")
+			}
+			return true
+
+		case strings.HasPrefix(req.NodeID, "hidemsg_ts_"):
+			tsTok := strings.TrimPrefix(req.NodeID, "hidemsg_ts_")
+			s.mu.Lock()
+			chID := s.activeID
+			ts := s.resolveMessageTSLocked(tsTok)
+			s.mu.Unlock()
+			if chID != "" && ts != "" {
+				s.plugin.hideMessage(chID, ts)
+				s.setNotice("已隐藏该条消息", "info")
+			}
+			return true
+
+		case strings.HasPrefix(req.NodeID, "hidemsg_"):
 			var idx int
 			if _, err := fmt.Sscanf(req.NodeID, "hidemsg_%d", &idx); err == nil {
 				s.mu.Lock()
@@ -1818,7 +2060,8 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 				}
 			}
 			return true
-		} else if strings.HasPrefix(req.NodeID, "pick_") {
+
+		case strings.HasPrefix(req.NodeID, "pick_"):
 			parts := strings.SplitN(req.NodeID, "_", 3)
 			if len(parts) == 3 {
 				if chID := s.resolveChannelIDByListItem("ch_" + parts[2]); chID != "" {
@@ -1829,6 +2072,92 @@ func (s *slackWorkspaceSession) handleNativeEvent(ctx context.Context, req godep
 		}
 	}
 	return true
+}
+
+func parseReactionButtonID(nodeID string) (emoji, tsTok string) {
+	switch {
+	case strings.HasPrefix(nodeID, "react_thumbsup_"):
+		return "thumbsup", strings.TrimPrefix(nodeID, "react_thumbsup_")
+	case strings.HasPrefix(nodeID, "react_eyes_"):
+		return "eyes", strings.TrimPrefix(nodeID, "react_eyes_")
+	case strings.HasPrefix(nodeID, "react_check_"):
+		return "white_check_mark", strings.TrimPrefix(nodeID, "react_check_")
+	default:
+		return "", ""
+	}
+}
+
+func (s *slackWorkspaceSession) triggerAddReaction(ctx context.Context, chID, ts, emoji string) {
+	lbl := fmt.Sprintf("正在添加表情回应 %s…", formatReactionLabel(emoji, 1))
+	s.runAsyncOrSync(ctx, lbl, chID, func(bg context.Context, seq uint64) {
+		b := s.plugin.getBackend()
+		if b == nil || !b.Configured() {
+			s.setError("Slack 尚未配置")
+			return
+		}
+		if err := b.AddReaction(bg, chID, ts, emoji); err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "already_reacted") {
+				s.setNotice("你已经添加过该表情回应", "info")
+				return
+			}
+			s.setError("添加回应失败: " + err.Error())
+			return
+		}
+		s.plugin.cache.InvalidateChannel(chID)
+		s.mu.Lock()
+		if strings.EqualFold(s.activeID, chID) {
+			for i := range s.messages {
+				if s.messages[i].TS == ts {
+					found := false
+					for ri := range s.messages[i].Reactions {
+						if strings.EqualFold(s.messages[i].Reactions[ri].Name, emoji) {
+							s.messages[i].Reactions[ri].Count++
+							s.messages[i].Reactions[ri].Mine = true
+							found = true
+							break
+						}
+					}
+					if !found {
+						s.messages[i].Reactions = append(s.messages[i].Reactions, Reaction{Name: emoji, Count: 1, Mine: true})
+					}
+					break
+				}
+			}
+		}
+		s.mu.Unlock()
+		s.setNotice("已回应 "+formatReactionLabel(emoji, 1), "ok")
+	})
+}
+
+func (s *slackWorkspaceSession) resolveMessageTSLocked(tsTok string) string {
+	for _, m := range s.messages {
+		if m.TS != "" && sanitizeSurfaceToken(m.TS) == tsTok {
+			return m.TS
+		}
+	}
+	return ""
+}
+
+func (s *slackWorkspaceSession) findMessageByTokenLocked(tsTok string) (Message, bool) {
+	for _, m := range s.messages {
+		if m.TS != "" && sanitizeSurfaceToken(m.TS) == tsTok {
+			return m, true
+		}
+	}
+	return Message{}, false
+}
+
+func (s *slackWorkspaceSession) appendQuoteToDraftLocked(m Message) {
+	snippet := truncateRunes(strings.ReplaceAll(renderSlackEmojis(m.Text), "\n", " "), 80)
+	if snippet == "" {
+		snippet = "[消息]"
+	}
+	quote := fmt.Sprintf("> %s: %s\n", strings.TrimSpace(m.Author), snippet)
+	if strings.TrimSpace(s.draftText) == "" {
+		s.draftText = quote
+	} else {
+		s.draftText = quote + s.draftText
+	}
 }
 
 func (s *slackWorkspaceSession) restoreDraftOnError(text string) {

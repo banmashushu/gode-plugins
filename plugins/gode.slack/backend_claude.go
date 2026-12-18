@@ -602,6 +602,7 @@ func mergeDMToolResults(results []string) ChannelPage {
 		Channels:   merged,
 		NextCursor: listPage.NextCursor,
 		HasMore:    listPage.HasMore,
+		SelfName:   recentPage.SelfName,
 	}
 }
 

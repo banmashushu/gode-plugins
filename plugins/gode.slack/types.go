@@ -42,6 +42,7 @@ type ChannelPage struct {
 	Channels   []Channel `json:"channels"`
 	NextCursor string    `json:"nextCursor,omitempty"`
 	HasMore    bool      `json:"hasMore,omitempty"`
+	SelfName   string    `json:"-"`
 }
 
 // Reaction is one emoji reaction pill on a Slack message.

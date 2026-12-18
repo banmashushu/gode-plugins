@@ -568,50 +568,120 @@ func TestServerSurfaceFullLifecycleAllControls(t *testing.T) {
 	}
 	v = view(6)
 
-	// 2. Open Thread, type reply (Refresh: "none"), send reply, close Thread.
-	ev(7, "op-thr-open", v.ViewVersion, "activate", "thread_0", "")
+	// 2. Per-message interactive controls: 1-click Reaction, Quote, Clear draft, Thread reply.
+	ev(7, "op-react", v.ViewVersion, "activate", "react_thumbsup_1700000100.000001", "")
+	if len(stub.reacts) != 1 || stub.reacts[0] != "C01:1700000100.000001:thumbsup" {
+		t.Fatalf("expected thumbsup reaction, got %+v", stub.reacts)
+	}
 	v = view(8)
-	er = ev(9, "op-thr-input", v.ViewVersion, "change", "thread_input", `{"value":"thread reply text"}`)
+	ev(9, "op-quote", v.ViewVersion, "activate", "quote_ts_1700000100.000001", "")
+	v = view(10)
+	if rawV, _ := json.Marshal(v); !strings.Contains(string(rawV), `Alice: 检查`) {
+		t.Fatalf("expected quoted message in sticky composer, got %s", string(rawV))
+	}
+	ev(11, "op-clear-draft", v.ViewVersion, "activate", "clear_draft", "")
+	v = view(12)
+
+	ev(13, "op-thr-open", v.ViewVersion, "activate", "thread_ts_1700000100.000001", "")
+	v = view(14)
+	er = ev(15, "op-thr-input", v.ViewVersion, "change", "thread_input", `{"value":"thread reply text"}`)
 	if er.Refresh != "none" {
 		t.Fatalf("expected Refresh=none for thread_input, got %+v", er)
 	}
-	ev(10, "op-thr-send", v.ViewVersion, "activate", "thread_send", "")
-	v = view(11)
+	ev(16, "op-thr-send", v.ViewVersion, "activate", "thread_send", "")
+	v = view(17)
 	if len(stub.sent) != 2 || stub.sent[1].ThreadTS == "" {
 		t.Fatalf("expected thread reply sent, got %+v", stub.sent)
 	}
-	ev(12, "op-thr-close", v.ViewVersion, "activate", "thread_close", "")
-	v = view(13)
+	ev(18, "op-thr-close", v.ViewVersion, "activate", "thread_close", "")
+	v = view(19)
 
 	// 3. Switch to Search tab, press Enter in search_input -> auto-search -> pick hit.
-	ev(14, "op-tab-search", v.ViewVersion, "select", "sb_tabs", `{"id":"search"}`)
-	v = view(15)
-	er = ev(16, "op-search-enter", v.ViewVersion, "change", "search_input", `{"value":"ENG-428"}`)
+	ev(20, "op-tab-search", v.ViewVersion, "select", "sb_tabs", `{"id":"search"}`)
+	v = view(21)
+	er = ev(22, "op-search-enter", v.ViewVersion, "change", "search_input", `{"value":"ENG-428"}`)
 	if er.Refresh != "view" {
 		t.Fatalf("expected search_input change to trigger Refresh=view search, got %+v", er)
 	}
-	v = view(17)
-	ev(18, "op-hit-select", v.ViewVersion, "list.select", "hit_list", `{"id":"hit_0_C01"}`)
-	v = view(19)
+	v = view(23)
+	ev(24, "op-hit-select", v.ViewVersion, "list.select", "hit_list", `{"id":"hit_0_C01"}`)
+	v = view(25)
 
 	// 4. Pin, hide, jump to hidden filter via left card button, unhide.
-	ev(20, "op-pin", v.ViewVersion, "activate", "toggle_pin", "")
-	v = view(21)
-	ev(22, "op-hide", v.ViewVersion, "activate", "hide_channel", "")
-	v = view(23)
-	ev(24, "op-show-hidden", v.ViewVersion, "activate", "show_hidden_filter", "")
-	v = view(25)
-	ev(26, "op-pick-hidden", v.ViewVersion, "list.select", "channel_list", `{"id":"ch_C01"}`)
+	ev(26, "op-pin", v.ViewVersion, "activate", "toggle_pin", "")
 	v = view(27)
-	ev(28, "op-unhide", v.ViewVersion, "activate", "unhide_channel", "")
-	_ = view(29)
+	ev(28, "op-hide", v.ViewVersion, "activate", "hide_channel", "")
+	v = view(29)
+	ev(30, "op-show-hidden", v.ViewVersion, "activate", "show_hidden_filter", "")
+	v = view(31)
+	ev(32, "op-pick-hidden", v.ViewVersion, "list.select", "channel_list", `{"id":"ch_C01"}`)
+	v = view(33)
+	ev(34, "op-unhide", v.ViewVersion, "activate", "unhide_channel", "")
+	_ = view(35)
 
-	call(30, godeplugin.MethodShutdown, map[string]any{})
+	call(36, godeplugin.MethodShutdown, map[string]any{})
 	_ = inW.Close()
 	if err := <-done; err != nil {
 		t.Fatalf("server exited with error: %v", err)
 	}
 	_ = invalidations
+}
+
+func TestSelfMessageDetectionEmojiAndStickySplitLayout(t *testing.T) {
+	ctx := context.Background()
+	p := NewSlackPlugin()
+	// Clear OS hints so we strictly test 1v1 DM self-deduction.
+	p.osFullName = ""
+	p.osUsername = ""
+	stub := newStubBackend()
+	stub.channels = append(stub.channels, Channel{ID: "D99", Name: "Yu Fu", Kind: "im"})
+	stub.messages["D99"] = []Message{
+		{TS: "1700000300.000001", ChannelID: "D99", Author: "Yu Fu", AuthorID: "U_YU", Text: "codex :eyes:"},
+		{TS: "1700000310.000002", ChannelID: "D99", Author: "Chuan Zhang", AuthorID: "U_ME", Text: ":thankyou: :joy:"},
+	}
+	p.SetBackend(stub)
+
+	widgetCaps := godeplugin.CapabilityList{godeplugin.CapabilityNative, godeplugin.CapabilityWidgets}
+	sess, _, err := p.Open(ctx, godeplugin.OpenRequest{
+		SessionID: "s-self", ProviderID: slackWorkspacePanel, Mode: "panel", Renderer: "native",
+		RenderCapabilities: &widgetCaps,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer sess.Close(ctx)
+
+	_, _ = sess.Event(ctx, godeplugin.EventRequest{
+		SessionID: "s-self", ViewID: "main", OpID: "t1", Type: "select", NodeID: "sb_tabs",
+		Payload: json.RawMessage(`{"id":"dms"}`),
+	})
+	_, _ = sess.Event(ctx, godeplugin.EventRequest{
+		SessionID: "s-self", ViewID: "main", OpID: "t2", Type: "list.select", NodeID: "channel_list",
+		Payload: json.RawMessage(`{"id":"ch_D99"}`),
+	})
+	vr, err := sess.View(ctx, godeplugin.ViewRequest{SessionID: "s-self", ViewID: "main"})
+	if err != nil {
+		t.Fatalf("View failed: %v", err)
+	}
+	if err := godeplugin.ValidateSurfaceViewWithCapabilities(vr, "native", widgetCaps); err != nil {
+		t.Fatalf("validation failed: %v", err)
+	}
+	// Right child must be a vertical split with sticky composer_pane at the bottom.
+	if vr.Root.Type != "split" || len(vr.Root.Children) != 2 || vr.Root.Children[1].ID != "right_split" {
+		t.Fatalf("expected nested right_split for sticky composer, got %+v", vr.Root)
+	}
+	raw, _ := json.Marshal(vr)
+	s := string(raw)
+	if !strings.Contains(s, `"text":"我"`) || !strings.Contains(s, `"text":"对方"`) {
+		t.Fatalf("expected distinct 我 and 对方 badges in DM cards, got: %s", s)
+	}
+	if !strings.Contains(s, "👀") || !strings.Contains(s, "🙏") || !strings.Contains(s, "😂") {
+		t.Fatalf("expected Slack emoji shortcodes rendered as Unicode emojis, got: %s", s)
+	}
+	// Verify learned self identity persists for public channels too.
+	if !p.isSelfMessage(Message{Author: "Chuan Zhang", AuthorID: "U_ME"}, &Channel{ID: "C01", Kind: "public"}) {
+		t.Fatalf("expected learned self identity to recognize Chuan Zhang in public channels")
+	}
 }
 
 func TestNativeWidgetsBudgetNewestMessagesAndDedupe(t *testing.T) {

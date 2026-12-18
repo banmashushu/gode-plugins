@@ -28,7 +28,80 @@ var (
 	reJiraKey         = regexp.MustCompile(`\b[A-Z][A-Z0-9]{1,9}-\d+\b`)
 	reCodeRef         = regexp.MustCompile(`\b(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.(?:go|ts|tsx|js|jsx|py|rb|rs|java|kt|sql|yaml|yml|json)(?::\d+)?\b`)
 	reSlackArchiveURL = regexp.MustCompile(`^/archives/([A-Za-z0-9]+)(?:/p(\d{10,}))?`)
+	// Slack emoji shortcode -> Unicode emoji rendering for native UI readability.
+	slackEmojiMap = map[string]string{
+		"joy": "😂", "eyes": "👀", "thankyou": "🙏", "pray": "🙏", "thanks": "🙏",
+		"+1": "👍", "thumbsup": "👍", "-1": "👎", "thumbsdown": "👎",
+		"white_check_mark": "✅", "heavy_check_mark": "✔️", "ok_hand": "👌", "ok": "🆗",
+		"fire": "🔥", "rocket": "🚀", "tada": "🎉", "100": "💯", "clap": "👏",
+		"heart": "❤️", "blue_heart": "💙", "green_heart": "💚", "sparkles": "✨",
+		"smile": "😄", "grin": "😁", "grinning": "😀", "sweat_smile": "😅", "rofl": "🤣",
+		"slightly_smiling_face": "🙂", "wink": "😉", "blush": "😊", "sob": "😭", "cry": "😢",
+		"thinking_face": "🤔", "facepalm": "🤦", "shrug": "🤷", "wave": "👋", "muscle": "💪",
+		"warning": "⚠️", "x": "❌", "bangbang": "‼️", "question": "❓", "bulb": "💡",
+		"star": "⭐", "star2": "🌟", "zap": "⚡", "bug": "🐛", "wrench": "🔧", "memo": "📝",
+		"hourglass": "⏳", "alarm_clock": "⏰", "check": "✅", "saluting_face": "🫡",
+		"raised_hands": "🙌", "partying_face": "🥳", "melting_face": "🫠", "sunglasses": "😎",
+		"hugging_face": "🤗", "exploding_head": "🤯", "laughing": "😆", "relaxed": "☺️",
+		"bowtie": "🎀", "shipit": "🐿️", "lgtm": "👍", "done": "✅",
+	}
+	reEmojiShortcode = regexp.MustCompile(`:([a-z0-9_+\-]+):`)
 )
+
+// renderSlackEmojis converts common Slack :shortcode: tokens into Unicode emojis.
+func renderSlackEmojis(s string) string {
+	return reEmojiShortcode.ReplaceAllStringFunc(s, func(m string) string {
+		code := strings.ToLower(strings.Trim(m, ":"))
+		if em, ok := slackEmojiMap[code]; ok {
+			return em
+		}
+		return m
+	})
+}
+
+func formatReactionLabel(name string, count int) string {
+	key := strings.ToLower(strings.Trim(strings.TrimSpace(name), ":"))
+	disp := ":" + key + ":"
+	if em, ok := slackEmojiMap[key]; ok {
+		disp = em
+	}
+	if count > 1 {
+		return fmt.Sprintf("%s %d", disp, count)
+	}
+	return disp
+}
+
+// formatCompactMsgTime turns verbose timestamps like "2026-12-18 15:09:05 CST"
+// into compact "15:09" (today) or "11-23 14:40" (other days).
+func formatCompactMsgTime(timeText, ts string) string {
+	if ts != "" {
+		secStr, _, _ := strings.Cut(strings.TrimSpace(ts), ".")
+		if sec, err := strconv.ParseInt(secStr, 10, 64); err == nil && sec > 0 {
+			t := time.Unix(sec, 0).Local()
+			now := time.Now().Local()
+			if t.Year() == now.Year() && t.YearDay() == now.YearDay() {
+				return t.Format("15:04")
+			}
+			if t.Year() == now.Year() {
+				return t.Format("01-02 15:04")
+			}
+			return t.Format("2006-01-02 15:04")
+		}
+	}
+	s := strings.TrimSpace(timeText)
+	if s == "" {
+		return ""
+	}
+	fields := strings.Fields(s)
+	if len(fields) >= 2 && len(fields[0]) == 10 && len(fields[1]) >= 5 {
+		today := time.Now().Local().Format("2006-01-02")
+		if fields[0] == today {
+			return fields[1][:5]
+		}
+		return fields[0][5:] + " " + fields[1][:5]
+	}
+	return truncateRunes(s, 18)
+}
 
 // extractMCPToolPayload unwraps standard MCP tool_result content blocks into a single text payload.
 func extractMCPToolPayload(raw json.RawMessage) string {
@@ -504,6 +577,7 @@ func formatSlackMrkdwn(s string) string {
 	s = strings.ReplaceAll(s, "&amp;", "&")
 	s = strings.ReplaceAll(s, "&lt;", "<")
 	s = strings.ReplaceAll(s, "&gt;", ">")
+	s = renderSlackEmojis(s)
 	return s
 }
 
@@ -707,7 +781,7 @@ func channelsFromRecentDMSearch(hits []SearchHit) ChannelPage {
 			LastTS: h.TS,
 		})
 	}
-	return ChannelPage{Channels: channels}
+	return ChannelPage{Channels: channels, SelfName: selfName}
 }
 
 func formatGroupDMMembers(raw string) string {
