@@ -1,32 +1,19 @@
-# Slack (Gode Plugin)
+# Slack (Gode 纯原生插件)
 
-面向 Gode IDE 的 Slack 协作插件，提供左侧原生侧栏、三级自适应「Slack 工作台」面板（`ui.webview/1`、`ui.widgets/1` 原生富组件与 `ui.native/1` 备选）、虚拟文档阅读、一键将讨论发给 AI 排查，以及 6 个内置 MCP 工具。
+面向 Gode IDE 的纯原生 Slack 协作插件，基于最新 Gode M0–M4 `ui.widgets/1` 原生渲染 SDK 构建（无 WebView），提供左侧原生侧栏、原生双栏「Slack 工作台」、虚拟文档阅读、一键将讨论发给 AI 排查，以及 6 个内置 MCP 工具。
 
 ## 核心能力
 
+- **纯原生「Slack 工作台」（`ui.widgets/1` + `events/1`）**
+  - 使用 Gode 原生 `split`、`list`（可本地搜索）、`card`、`markdown`、`badge`、`divider`、`tabs`、`progress` 渲染完整双栏聊天体验，与 Gode 主题、字体与快捷键完全融合。
+  - **非阻塞加载进度条**：点击频道/私信、刷新、搜索或发消息时立即展示原生 `progress`（`indeterminate`）加载条，后台拉取完成后自动刷新。
+  - 兼容旧版宿主自动回退至 `ui.native/1`。
+- **智能排序、手动排序与会话隐藏**
+  - **私信智能默认排序**：置顶 → 手动排序 → 最近打开 → 1v1 私信优先于多人旧群聊，支持筛选「私信优先 / 仅 1v1 / 仅群聊 / 已置顶 / 按名称 / 已隐藏」。
+  - **手动排序持久化**：支持在侧栏右键菜单或工作台顶部一键 **★ 置顶 / ↑ 上移 / ↓ 下移**，顺序自动保存到插件配置。
+  - **一键隐藏不关注内容**：不想看的群聊或频道可一键 **✕ 隐藏会话**（随时在「已隐藏」视图恢复），支持关闭当前聊天视图、默认自动过滤 `has joined the channel` 系统提示及隐藏单条消息。
 - **双后端无缝切换**
-  - **Claude 中转模式（`claude_relay`，默认）**：复用本机已登录 Claude Code 的 `claude.ai Slack` 授权，**免公司 Slack App 审批**即可读取公开/私密频道、私信、Thread、跨频道搜索并发送回复。插件后台保活单个精简 `stream-json` 进程（禁用所有无关 MCP 与内置工具，仅保留 30 个 Slack 工具并直接解析原始 `tool_result`），配合本地 TTL 缓存大幅降低延迟与消耗。
-  - **原生 Token 直连模式（`token`）**：配置 Slack User Token（`xoxp-`）或 Bot Token（`xoxb-`），直接调用 `https://slack.com/api/*`，零 AI 额度消耗、毫秒级响应。
-- **三级自适应「Slack 工作台」面板（`slack_workspace`）**
-  - **WebView 渲染（`ui.webview/1`）**：多频道标签页、频道/私信/搜索切换、消息流、Emoji 反应、右侧 Thread 抽屉、快捷发送与回复。
-  - **原生富组件渲染（`ui.widgets/1`）**：基于 Gode 最新原生组件 SDK，使用 `split`、`list`（支持本地筛选）、`card`、`markdown`、`badge`、`divider` 原生渲染完整双栏聊天界面。
-  - **经典原生备选（`ui.native/1`）**：兼容旧版宿主。
-- **侧栏与虚拟文档**
-  - 侧栏支持「频道 / 私信 / 搜索」三个标签、粘贴 `*.slack.com/archives/...` 链接直达、置顶常用频道。
-  - 打开频道或 Thread 虚拟文档时自动提取消息中的 Jira 工单号和代码路径（`file:line`），点击 **发给 AI 分析** 直接注入 Gode AI 侧栏。
+  - **Claude 中转模式（`claude_relay`，默认）**：复用本机 Claude Code 已授权的 `claude.ai Slack`，免公司 Slack App 审批。后台保活单个精简 `stream-json` 进程并直接解析原始 `tool_result`，配合本地 TTL 缓存大幅降低延迟与消耗。
+  - **原生 Token 直连模式（`token`）**：配置 Slack User Token（`xoxp-`）或 Bot Token（`xoxb-`）直连 `https://slack.com/api/*`。
 - **内置 MCP 工具（`mcp:register`）**
-  - `slack_list_channels`
-  - `slack_get_channel_history`
-  - `slack_get_thread`
-  - `slack_search_messages`
-  - `slack_post_message`（写操作）
-  - `slack_add_reaction`（写操作）
-
-## 本地开发与校验
-
-```sh
-gofmt -l plugins/gode.slack
-go vet ./plugins/gode.slack/...
-go test -race -count=1 ./plugins/gode.slack/...
-python3 -B scripts/build-dev.py plugins/gode.slack --output dist/development/slack
-```
+  - `slack_list_channels`、`slack_get_channel_history`、`slack_get_thread`、`slack_search_messages`、`slack_post_message`、`slack_add_reaction`。

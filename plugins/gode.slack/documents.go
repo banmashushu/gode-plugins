@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"slices"
+	"sort"
 	"strings"
 
 	"github.com/banmashushu/gode-plugins/pkg/godeplugin"
@@ -43,12 +45,21 @@ func (p *SlackPlugin) OpenDocument(ctx context.Context, params godeplugin.Docume
 	if err != nil {
 		return godeplugin.DocumentView{}, err
 	}
-	// If the Slack workbench panel is already open, sync it to this conversation as well.
+	p.markRecent(channelID)
+	// Sync any open Slack workbench panel to this conversation immediately.
 	p.setWorkspaceTarget(ctx, channelID, threadTS)
 	if kind == "thread" {
 		return p.openThreadDocument(ctx, channelID, threadTS, params.Refresh)
 	}
 	return p.openChannelDocument(ctx, channelID, params.Refresh)
+}
+
+func sortMessagesChronologically(msgs []Message) []Message {
+	out := slices.Clone(msgs)
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].TS < out[j].TS
+	})
+	return out
 }
 
 func (p *SlackPlugin) openChannelDocument(ctx context.Context, channelID string, refresh bool) (godeplugin.DocumentView, error) {
@@ -68,6 +79,12 @@ func (p *SlackPlugin) openChannelDocument(ctx context.Context, channelID string,
 	if chName == "" {
 		chName = channelID
 	}
+	displayTitle := "#" + chName
+	if chMeta.ID != "" {
+		displayTitle = formatChannelDisplay(chMeta)
+	}
+
+	visibleMsgs := sortMessagesChronologically(p.filterVisibleMessages(channelID, page.Messages))
 
 	var md strings.Builder
 	if chMeta.Topic != "" {
@@ -78,10 +95,10 @@ func (p *SlackPlugin) openChannelDocument(ctx context.Context, channelID string,
 	var linked []godeplugin.LinkedItem
 	var comments []godeplugin.CommentItem
 
-	if len(page.Messages) == 0 {
-		md.WriteString("_该频道暂无最近消息。_\n")
+	if len(visibleMsgs) == 0 {
+		md.WriteString("_该会话暂无可见消息。_\n")
 	} else {
-		for _, m := range page.Messages {
+		for _, m := range visibleMsgs {
 			allText.WriteString(m.Text)
 			allText.WriteByte('\n')
 			header := fmt.Sprintf("### %s", m.Author)
@@ -116,8 +133,8 @@ func (p *SlackPlugin) openChannelDocument(ctx context.Context, channelID string,
 	}
 
 	meta := []godeplugin.MetaItem{
-		{Label: "频道 ID", Value: channelID},
-		{Label: "消息数", Value: fmt.Sprintf("%d 条", len(page.Messages)), Tone: "accent"},
+		{Label: "会话 ID", Value: channelID},
+		{Label: "消息数", Value: fmt.Sprintf("%d 条", len(visibleMsgs)), Tone: "accent"},
 	}
 	if b := p.getBackend(); b != nil {
 		meta = append(meta, godeplugin.MetaItem{Label: "连接方式", Value: b.StatusLabel(), Tone: "ok"})
@@ -131,17 +148,18 @@ func (p *SlackPlugin) openChannelDocument(ctx context.Context, channelID string,
 
 	return godeplugin.DocumentView{
 		URI:          buildSlackChannelURI(channelID),
-		TabTitle:     "#" + chName,
-		Title:        "#" + chName,
-		KindBadge:    "Slack 频道",
+		TabTitle:     truncateRunes(displayTitle, 24),
+		Title:        displayTitle,
+		KindBadge:    "Slack 会话",
 		Meta:         meta,
 		MarkdownBody: md.String(),
 		LinkedItems:  linked,
 		Comments:     comments,
 		Actions: []godeplugin.ActionButton{
-			{ID: "slack.openWorkspace", Label: "在工作台打开", Primary: true, Payload: channelID},
+			{ID: "slack.openWorkspace", Label: "进入原生工作台聊天", Primary: true, Payload: channelID},
 			{ID: "slack.sendMessage", Label: "发送消息", Payload: channelID},
 			{ID: "slack.sendToAI", Label: "发给 AI 分析", Payload: channelID},
+			{ID: "slack.hideChannel", Label: "隐藏此会话", Payload: channelID},
 		},
 	}, nil
 }
@@ -162,10 +180,11 @@ func (p *SlackPlugin) openThreadDocument(ctx context.Context, channelID, threadT
 		chName = channelID
 	}
 
+	visibleMsgs := sortMessagesChronologically(p.filterVisibleMessages(channelID, page.Messages))
 	var md strings.Builder
 	var comments []godeplugin.CommentItem
 	allText := strings.Builder{}
-	for i, m := range page.Messages {
+	for i, m := range visibleMsgs {
 		allText.WriteString(m.Text)
 		allText.WriteByte('\n')
 		if i == 0 {
@@ -182,9 +201,9 @@ func (p *SlackPlugin) openThreadDocument(ctx context.Context, channelID, threadT
 	}
 
 	meta := []godeplugin.MetaItem{
-		{Label: "所属频道", Value: "#" + chName},
+		{Label: "所属会话", Value: "#" + chName},
 		{Label: "Thread TS", Value: threadTS},
-		{Label: "消息数", Value: fmt.Sprintf("%d 条", len(page.Messages)), Tone: "accent"},
+		{Label: "消息数", Value: fmt.Sprintf("%d 条", len(visibleMsgs)), Tone: "accent"},
 	}
 	if jiraKeys := extractJiraKeys(allText.String()); len(jiraKeys) > 0 {
 		meta = append(meta, godeplugin.MetaItem{Label: "关联工单", Value: strings.Join(jiraKeys, ", "), Tone: "ok"})
@@ -193,8 +212,8 @@ func (p *SlackPlugin) openThreadDocument(ctx context.Context, channelID, threadT
 	payload := channelID + "|" + threadTS
 	return godeplugin.DocumentView{
 		URI:          buildSlackThreadURI(channelID, threadTS),
-		TabTitle:     fmt.Sprintf("Thread · #%s", chName),
-		Title:        fmt.Sprintf("Thread 讨论串 · #%s", chName),
+		TabTitle:     fmt.Sprintf("Thread · %s", truncateRunes(chName, 18)),
+		Title:        fmt.Sprintf("Thread 讨论串 · %s", chName),
 		KindBadge:    "Slack Thread",
 		Meta:         meta,
 		MarkdownBody: md.String(),
@@ -202,13 +221,13 @@ func (p *SlackPlugin) openThreadDocument(ctx context.Context, channelID, threadT
 		LinkedItems: []godeplugin.LinkedItem{
 			{
 				ID:          channelID,
-				Title:       "返回频道 #" + chName,
+				Title:       "返回会话 " + chName,
 				DocumentURI: buildSlackChannelURI(channelID),
 			},
 		},
 		Actions: []godeplugin.ActionButton{
-			{ID: "slack.openWorkspace", Label: "在工作台打开", Primary: true, Payload: payload},
-			{ID: "slack.replyThread", Label: "回复 Thread", Payload: payload},
+			{ID: "slack.openWorkspace", Label: "在工作台回复", Primary: true, Payload: payload},
+			{ID: "slack.replyThread", Label: "快捷回复 Thread", Payload: payload},
 			{ID: "slack.sendToAI", Label: "发给 AI 排查", Payload: payload},
 		},
 	}, nil

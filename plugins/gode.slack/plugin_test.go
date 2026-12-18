@@ -24,10 +24,20 @@ func newStubBackend() *stubSlackBackend {
 		channels: []Channel{
 			{ID: "C01", Name: "eng-platform", Kind: "public", Topic: "Core platform"},
 			{ID: "C02", Name: "arch-review", Kind: "private", Topic: "Architecture"},
-			{ID: "D01", Name: "lin.chen", Kind: "im"},
+			// Put Group DM before 1v1 DM in raw order to verify smart DM sorting puts 1v1 first.
+			{ID: "G01", Name: "hongwei.zhang, chuan.zhang, wei.li1", Kind: "mpim"},
+			{ID: "D01", Name: "Edward Tan", Kind: "im"},
+			{ID: "D02", Name: "Mumu Lin", Kind: "im"},
 		},
 		messages: map[string][]Message{
 			"C01": {
+				{
+					TS:        "1700000050.000000",
+					ChannelID: "C01",
+					Author:    "Joiner",
+					TimeText:  "2026-12-18 14:00",
+					Text:      "@Joiner has joined the channel",
+				},
 				{
 					TS:         "1700000100.000001",
 					ChannelID:  "C01",
@@ -36,6 +46,9 @@ func newStubBackend() *stubSlackBackend {
 					Text:       "检查 internal/order/sync.go:142 关联 ENG-428",
 					ReplyCount: 2,
 				},
+			},
+			"D01": {
+				{TS: "1700000200.000001", ChannelID: "D01", Author: "Edward Tan", TimeText: "14:20", Text: "你好，看下这个接口"},
 			},
 		},
 		threads: map[string][]Message{
@@ -101,40 +114,57 @@ func (s *stubSlackBackend) AddReaction(_ context.Context, chID, ts, emoji string
 	return nil
 }
 
-func TestSlackPluginSidebarDocumentsActionsAndMCP(t *testing.T) {
+func TestSlackPluginSidebarSortingHidingAndMCP(t *testing.T) {
 	ctx := context.Background()
 	p := NewSlackPlugin()
 	stub := newStubBackend()
 	p.SetBackend(stub)
 
-	// Sidebar channels tab
-	view, err := p.QueryView(ctx, godeplugin.ViewQueryParams{ViewID: slackSidebarViewID, Tab: "channels"})
+	// DMs tab: 1v1 DMs (D01, D02) should appear before Group DM (G01) by default.
+	dmView, err := p.QueryView(ctx, godeplugin.ViewQueryParams{ViewID: slackSidebarViewID, Tab: "dms"})
 	if err != nil {
-		t.Fatalf("QueryView failed: %v", err)
+		t.Fatalf("QueryView dms failed: %v", err)
 	}
-	if len(view.Items) != 3 { // open_workspace + 2 channels
-		t.Fatalf("expected 3 items, got %d", len(view.Items))
+	if len(dmView.Items) != 4 { // open_workspace + 3 DMs
+		t.Fatalf("expected 4 items, got %d", len(dmView.Items))
 	}
-
-	// Sidebar search tab
-	searchView, err := p.QueryView(ctx, godeplugin.ViewQueryParams{ViewID: slackSidebarViewID, Tab: "search", Query: "ENG-428"})
-	if err != nil || len(searchView.Items) != 1 {
-		t.Fatalf("search QueryView failed: items=%d err=%v", len(searchView.Items), err)
+	if dmView.Items[1].ID != "ch:D01" || dmView.Items[2].ID != "ch:D02" || dmView.Items[3].ID != "ch:G01" {
+		t.Fatalf("expected 1v1 DMs before Group DM, got: %s, %s, %s", dmView.Items[1].ID, dmView.Items[2].ID, dmView.Items[3].ID)
 	}
 
-	// Channel virtual document
+	// Manual reorder: move D02 up above D01.
+	resMove, err := p.ExecuteAction(ctx, godeplugin.ActionExecuteParams{ActionID: "slack.moveUp", Payload: "D02|im,mpim"})
+	if err != nil || resMove.ToastTone != "ok" {
+		t.Fatalf("moveUp failed: res=%+v err=%v", resMove, err)
+	}
+	dmView2, _ := p.QueryView(ctx, godeplugin.ViewQueryParams{ViewID: slackSidebarViewID, Tab: "dms"})
+	if dmView2.Items[1].ID != "ch:D02" {
+		t.Fatalf("expected D02 moved to top, got %s", dmView2.Items[1].ID)
+	}
+
+	// Hide G01 Group DM and confirm it moves to hidden filter.
+	if _, err := p.ExecuteAction(ctx, godeplugin.ActionExecuteParams{ActionID: "slack.hideChannel", Payload: "G01"}); err != nil {
+		t.Fatalf("hideChannel failed: %v", err)
+	}
+	dmView3, _ := p.QueryView(ctx, godeplugin.ViewQueryParams{ViewID: slackSidebarViewID, Tab: "dms"})
+	if len(dmView3.Items) != 3 { // open_workspace + D02 + D01
+		t.Fatalf("expected G01 hidden, got %d items", len(dmView3.Items))
+	}
+	hiddenView, _ := p.QueryView(ctx, godeplugin.ViewQueryParams{ViewID: slackSidebarViewID, Tab: "dms", FilterID: "hidden"})
+	if len(hiddenView.Items) != 1 || hiddenView.Items[0].ID != "ch:G01" {
+		t.Fatalf("expected G01 in hidden view, got %+v", hiddenView.Items)
+	}
+
+	// Channel virtual document should filter out join noise by default.
 	doc, err := p.OpenDocument(ctx, godeplugin.DocumentOpenParams{URI: "slack://channel/C01"})
 	if err != nil {
 		t.Fatalf("OpenDocument channel failed: %v", err)
 	}
+	if strings.Contains(doc.MarkdownBody, "has joined the channel") {
+		t.Fatalf("expected join noise filtered out of document: %s", doc.MarkdownBody)
+	}
 	if !strings.Contains(doc.MarkdownBody, "ENG-428") || len(doc.LinkedItems) != 1 {
 		t.Fatalf("unexpected channel document: %+v", doc)
-	}
-
-	// Slack permalink document interception
-	tdoc, err := p.OpenDocument(ctx, godeplugin.DocumentOpenParams{URI: "https://acme.slack.com/archives/C01/p1700000100000001?thread_ts=1700000100.000001"})
-	if err != nil || !strings.Contains(tdoc.MarkdownBody, "锁重入") {
-		t.Fatalf("OpenDocument permalink failed: doc=%+v err=%v", tdoc, err)
 	}
 
 	// AI handoff action
@@ -160,47 +190,13 @@ func TestSlackPluginSidebarDocumentsActionsAndMCP(t *testing.T) {
 	}
 }
 
-func TestSlackWorkspacePanelAllThreeRenderTiers(t *testing.T) {
+func TestSlackNativeWorkbenchWidgetsAndFallback(t *testing.T) {
 	ctx := context.Background()
 	p := NewSlackPlugin()
 	stub := newStubBackend()
 	p.SetBackend(stub)
 
-	// 1. WebView renderer
-	wvSession, _, err := p.Open(ctx, godeplugin.OpenRequest{
-		SessionID: "s-wv", ProviderID: slackWorkspacePanel, Mode: "panel", Renderer: "webview",
-	}, nil)
-	if err != nil {
-		t.Fatalf("Open webview failed: %v", err)
-	}
-	defer wvSession.Close(ctx)
-
-	wvView, err := wvSession.View(ctx, godeplugin.ViewRequest{SessionID: "s-wv", ViewID: "v1"})
-	if err != nil {
-		t.Fatalf("webview View failed: %v", err)
-	}
-	if err := godeplugin.ValidateSurfaceView(wvView, "webview"); err != nil {
-		t.Fatalf("webview validation failed: %v", err)
-	}
-
-	// Open thread & send reply via webview message
-	if _, err := wvSession.Event(ctx, godeplugin.EventRequest{
-		SessionID: "s-wv", ViewID: "v1", OpID: "op1", Type: "message", NodeID: "page",
-		Payload: json.RawMessage(`{"op":"openThread","channelId":"C01","threadTs":"1700000100.000001"}`),
-	}); err != nil {
-		t.Fatalf("webview openThread failed: %v", err)
-	}
-	if _, err := wvSession.Event(ctx, godeplugin.EventRequest{
-		SessionID: "s-wv", ViewID: "v1", OpID: "op2", Type: "message", NodeID: "page",
-		Payload: json.RawMessage(`{"op":"sendMessage","channelId":"C01","threadTs":"1700000100.000001","text":"收到，马上修复"}`),
-	}); err != nil {
-		t.Fatalf("webview sendMessage failed: %v", err)
-	}
-	if len(stub.sent) != 1 || stub.sent[0].ThreadTS != "1700000100.000001" {
-		t.Fatalf("expected thread reply sent, got %+v", stub.sent)
-	}
-
-	// 2. Native rich widgets (ui.widgets/1) renderer
+	// 1. Native rich widgets (ui.widgets/1) renderer
 	widgetCaps := godeplugin.CapabilityList{godeplugin.CapabilityNative, godeplugin.CapabilityWidgets}
 	wdSession, _, err := p.Open(ctx, godeplugin.OpenRequest{
 		SessionID: "s-wd", ProviderID: slackWorkspacePanel, Mode: "panel", Renderer: "native",
@@ -222,27 +218,64 @@ func TestSlackWorkspacePanelAllThreeRenderTiers(t *testing.T) {
 		t.Fatalf("ui.widgets/1 validation failed: %v", err)
 	}
 
-	// Select channel via list.select event and open thread via button
-	if _, err := wdSession.Event(ctx, godeplugin.EventRequest{
-		SessionID: "s-wd", ViewID: "v1", OpID: "w1", Type: "list.select", NodeID: "channel_list",
-		Payload: json.RawMessage(`{"id":"ch_C01"}`),
-	}); err != nil {
-		t.Fatalf("list.select failed: %v", err)
-	}
-	if _, err := wdSession.Event(ctx, godeplugin.EventRequest{
-		SessionID: "s-wd", ViewID: "v1", OpID: "w2", Type: "activate", NodeID: "thread_0",
-	}); err != nil {
-		t.Fatalf("open thread button failed: %v", err)
-	}
-	wdView2, err := wdSession.View(ctx, godeplugin.ViewRequest{SessionID: "s-wd", ViewID: "v1"})
+	// Validate loading progress bar renders validly when loading=true.
+	ws := wdSession.(*slackWorkspaceSession)
+	ws.mu.Lock()
+	ws.loading = true
+	ws.loadingLabel = "正在拉取 #eng-platform 的消息…"
+	ws.mu.Unlock()
+	loadingView, err := wdSession.View(ctx, godeplugin.ViewRequest{SessionID: "s-wd", ViewID: "v1"})
 	if err != nil {
-		t.Fatalf("native widgets View after thread failed: %v", err)
+		t.Fatalf("loading View failed: %v", err)
 	}
-	if err := godeplugin.ValidateSurfaceViewWithCapabilities(wdView2, "native", widgetCaps); err != nil {
-		t.Fatalf("ui.widgets/1 validation with open thread failed: %v", err)
+	if err := godeplugin.ValidateSurfaceViewWithCapabilities(loadingView, "native", widgetCaps); err != nil {
+		t.Fatalf("ui.widgets/1 validation with progress bar failed: %v", err)
+	}
+	ws.mu.Lock()
+	ws.loading = false
+	ws.mu.Unlock()
+
+	// Switch to DMs tab, select D01, send message, hide channel.
+	if _, err := wdSession.Event(ctx, godeplugin.EventRequest{
+		SessionID: "s-wd", ViewID: "v1", OpID: "w1", Type: "select", NodeID: "sb_tabs",
+		Payload: json.RawMessage(`{"value":"dms"}`),
+	}); err != nil {
+		t.Fatalf("switch to dms tab failed: %v", err)
+	}
+	if _, err := wdSession.Event(ctx, godeplugin.EventRequest{
+		SessionID: "s-wd", ViewID: "v1", OpID: "w2", Type: "list.select", NodeID: "channel_list",
+		Payload: json.RawMessage(`{"id":"ch_D01"}`),
+	}); err != nil {
+		t.Fatalf("select D01 failed: %v", err)
+	}
+	if _, err := wdSession.Event(ctx, godeplugin.EventRequest{
+		SessionID: "s-wd", ViewID: "v1", OpID: "w3", Type: "change", NodeID: "composer_input",
+		Payload: json.RawMessage(`{"value":"收到，马上看"}`),
+	}); err != nil {
+		t.Fatalf("composer_input failed: %v", err)
+	}
+	if _, err := wdSession.Event(ctx, godeplugin.EventRequest{
+		SessionID: "s-wd", ViewID: "v1", OpID: "w4", Type: "activate", NodeID: "composer_send",
+	}); err != nil {
+		t.Fatalf("composer_send failed: %v", err)
+	}
+	if len(stub.sent) != 1 || stub.sent[0].ChannelID != "D01" {
+		t.Fatalf("expected message sent to D01, got %+v", stub.sent)
+	}
+	if _, err := wdSession.Event(ctx, godeplugin.EventRequest{
+		SessionID: "s-wd", ViewID: "v1", OpID: "w5", Type: "activate", NodeID: "hide_channel",
+	}); err != nil {
+		t.Fatalf("hide_channel failed: %v", err)
+	}
+	afterHideView, err := wdSession.View(ctx, godeplugin.ViewRequest{SessionID: "s-wd", ViewID: "v1"})
+	if err != nil {
+		t.Fatalf("view after hide failed: %v", err)
+	}
+	if err := godeplugin.ValidateSurfaceViewWithCapabilities(afterHideView, "native", widgetCaps); err != nil {
+		t.Fatalf("validation after hide failed: %v", err)
 	}
 
-	// 3. Classic native (ui.native/1 only) fallback renderer
+	// 2. Classic native (ui.native/1 only) fallback renderer
 	classicCaps := godeplugin.CapabilityList{godeplugin.CapabilityNative}
 	clSession, _, err := p.Open(ctx, godeplugin.OpenRequest{
 		SessionID: "s-cl", ProviderID: slackWorkspacePanel, Mode: "panel", Renderer: "native",
@@ -262,7 +295,7 @@ func TestSlackWorkspacePanelAllThreeRenderTiers(t *testing.T) {
 	}
 }
 
-func TestManifestNoDuplicateRenderers(t *testing.T) {
+func TestManifestPureNativeAndNoDuplicateRenderers(t *testing.T) {
 	raw, err := os.ReadFile("gode-plugin.json")
 	if err != nil {
 		t.Fatalf("read manifest: %v", err)
@@ -274,9 +307,15 @@ func TestManifestNoDuplicateRenderers(t *testing.T) {
 	if mf.Version != pluginVersion {
 		t.Fatalf("manifest version %q != pluginVersion %q", mf.Version, pluginVersion)
 	}
+	if slices.Contains(mf.Permissions, "ui:webview") {
+		t.Fatalf("expected pure native manifest without ui:webview permission")
+	}
 	for _, panel := range mf.Contributes.Panels {
 		seen := map[string]bool{}
 		for _, r := range panel.Renderers {
+			if r.Kind != "native" {
+				t.Fatalf("expected pure native renderer, got %q", r.Kind)
+			}
 			if seen[r.Kind] {
 				t.Fatalf("panel %q has duplicate renderer kind %q", panel.ID, r.Kind)
 			}

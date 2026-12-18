@@ -44,6 +44,7 @@ func (p *SlackPlugin) QueryView(ctx context.Context, params godeplugin.ViewQuery
 	// If the user pastes a Slack archive URL in the search box, surface a direct jump item.
 	if chID, msgTS, threadTS, ok := parseSlackPermalink(query); ok {
 		uri := buildSlackChannelURI(chID)
+		payload := chID
 		label := "打开链接所在频道 " + chID
 		if threadTS != "" || msgTS != "" {
 			ts := threadTS
@@ -51,6 +52,7 @@ func (p *SlackPlugin) QueryView(ctx context.Context, params godeplugin.ViewQuery
 				ts = msgTS
 			}
 			uri = buildSlackThreadURI(chID, ts)
+			payload = chID + "|" + ts
 			label = fmt.Sprintf("打开链接所在 Thread (%s)", chID)
 		}
 		res.Items = []godeplugin.ViewItem{
@@ -60,8 +62,15 @@ func (p *SlackPlugin) QueryView(ctx context.Context, params godeplugin.ViewQuery
 				Subtitle:    query,
 				Badge:       "直达",
 				BadgeTone:   "accent",
-				Icon:        "link",
+				Icon:        "globe",
 				DocumentURI: uri,
+				QuickAction: &godeplugin.ActionButton{
+					ID:      "slack.openWorkspace",
+					Label:   "在工作台聊天",
+					Icon:    "play",
+					Primary: true,
+					Payload: payload,
+				},
 			},
 		}
 		return res, nil
@@ -69,39 +78,84 @@ func (p *SlackPlugin) QueryView(ctx context.Context, params godeplugin.ViewQuery
 
 	switch tab {
 	case "dms":
-		return p.queryChannelsSidebar(ctx, res, "im,mpim", query, params.Cursor, params.Refresh)
+		return p.queryChannelsSidebar(ctx, res, "im,mpim", query, params.FilterID, params.Cursor, params.Refresh)
 	case "search":
 		return p.querySearchSidebar(ctx, res, query, params.Refresh)
 	default:
-		return p.queryChannelsSidebar(ctx, res, "public_channel,private_channel", query, params.Cursor, params.Refresh)
+		return p.queryChannelsSidebar(ctx, res, "public_channel,private_channel", query, params.FilterID, params.Cursor, params.Refresh)
 	}
 }
 
-func (p *SlackPlugin) queryChannelsSidebar(ctx context.Context, res godeplugin.ViewQueryResult, types, query, cursor string, refresh bool) (godeplugin.ViewQueryResult, error) {
+func (p *SlackPlugin) sidebarFiltersForTypes(types string) []godeplugin.ViewFilter {
+	hiddenLabel := "已隐藏"
+	if n := p.hiddenCount(); n > 0 {
+		hiddenLabel = fmt.Sprintf("已隐藏 (%d)", n)
+	}
+	if types == "im,mpim" {
+		return []godeplugin.ViewFilter{
+			{ID: "default", Label: "私信优先"},
+			{ID: "im_only", Label: "仅 1v1"},
+			{ID: "mpim_only", Label: "仅群聊"},
+			{ID: "pinned", Label: "已置顶"},
+			{ID: "hidden", Label: hiddenLabel},
+		}
+	}
+	return []godeplugin.ViewFilter{
+		{ID: "default", Label: "默认"},
+		{ID: "pinned", Label: "已置顶"},
+		{ID: "alpha", Label: "按名称"},
+		{ID: "hidden", Label: hiddenLabel},
+	}
+}
+
+func (p *SlackPlugin) queryChannelsSidebar(ctx context.Context, res godeplugin.ViewQueryResult, types, query, filterID, cursor string, refresh bool) (godeplugin.ViewQueryResult, error) {
+	if filterID == "" {
+		filterID = "default"
+	}
+	res.Filters = p.sidebarFiltersForTypes(types)
+	res.ActiveFilt = filterID
+
 	if types == "im,mpim" {
 		res.SearchPlaceholder = "筛选私信或群聊名称…"
 	} else {
 		res.SearchPlaceholder = "筛选频道名称，或粘贴 Slack 链接…"
 	}
 
-	page, err := p.cachedListChannels(ctx, types, cursor, 30, refresh)
-	if err != nil {
-		res.Problem = err.Error()
-		res.EmptyState = &godeplugin.EmptyState{
-			Title:       "无法读取 Slack 频道",
-			Description: err.Error(),
-			ActionID:    "slack.openWorkspace",
-			ActionLabel: "打开 Slack 工作台",
+	// Fetch raw/cached page without filtering out hidden yet so "hidden" filter works smoothly.
+	var rawPage ChannelPage
+	var err error
+	if cursor == "" && !refresh {
+		if cached, ok := p.cache.GetChannels(types); ok {
+			rawPage = cached
 		}
-		return res, nil
+	}
+	if len(rawPage.Channels) == 0 && (cursor != "" || refresh || err == nil) {
+		if _, ok := p.cache.GetChannels(types); !ok || cursor != "" || refresh {
+			b := p.getBackend()
+			rawPage, err = b.ListChannels(ctx, types, cursor, 30)
+			if err != nil {
+				res.Problem = err.Error()
+				res.EmptyState = &godeplugin.EmptyState{
+					Title:       "无法读取 Slack 会话",
+					Description: err.Error(),
+					ActionID:    "slack.openWorkspace",
+					ActionLabel: "打开 Slack 工作台",
+				}
+				return res, nil
+			}
+			if cursor == "" {
+				p.cache.PutChannels(types, rawPage)
+			}
+		}
 	}
 
+	page := p.organizeChannels(rawPage, filterID, filterID == "hidden")
 	items := make([]godeplugin.ViewItem, 0, len(page.Channels)+1)
-	if cursor == "" {
+	if cursor == "" && filterID != "hidden" {
 		items = append(items, godeplugin.ViewItem{
 			ID:        "action:open_workspace",
-			Title:     "打开 Slack 工作台",
-			Subtitle:  "完整聊天流 · Thread 抽屉 · 发消息 · 一键发给 AI",
+			Title:     "打开原生 Slack 工作台",
+			Subtitle:  "双栏原生聊天 · 排序/隐藏会话 · Thread · 发消息",
 			Badge:     "工作台",
 			BadgeTone: "accent",
 			Icon:      "chat",
@@ -124,51 +178,90 @@ func (p *SlackPlugin) queryChannelsSidebar(ctx context.Context, res godeplugin.V
 			sub = ch.Purpose
 		}
 		if sub == "" {
-			sub = ch.ID
+			if ch.Kind == "im" {
+				sub = "点击右侧 ▶ 进入聊天 · 右键可排序/隐藏"
+			} else {
+				sub = ch.ID
+			}
 		}
 		badge := ""
 		badgeTone := ""
 		if ch.Pinned {
-			badge = "★ 常用"
+			badge = "置顶"
 			badgeTone = "accent"
 		} else if ch.Kind == "private" {
 			badge = "私密"
+		} else if ch.Kind == "mpim" {
+			badge = "群聊"
 		}
-		pinLabel := "置顶到常用"
+		pinLabel := "★ 置顶到顶部"
 		if ch.Pinned {
 			pinLabel = "取消置顶"
 		}
-		items = append(items, godeplugin.ViewItem{
-			ID:          "ch:" + ch.ID,
-			Title:       formatChannelDisplay(ch),
-			Subtitle:    truncateRunes(sub, 64),
-			Badge:       badge,
-			BadgeTone:   badgeTone,
-			Icon:        channelIcon(ch.Kind),
-			DocumentURI: buildSlackChannelURI(ch.ID),
-			QuickAction: &godeplugin.ActionButton{
-				ID:      "slack.openWorkspace",
-				Label:   "在工作台聊天",
-				Icon:    "chat",
+
+		ctxActions := []godeplugin.ContextAction{
+			{ID: "slack.openWorkspace", Label: "在工作台聊天", Payload: ch.ID},
+			{ID: "slack.sendMessage", Label: "快捷发消息…", Payload: ch.ID},
+			{ID: "slack.togglePin", Label: pinLabel, Payload: ch.ID},
+			{ID: "slack.moveUp", Label: "↑ 上移一位", Payload: ch.ID + "|" + types},
+			{ID: "slack.moveDown", Label: "↓ 下移一位", Payload: ch.ID + "|" + types},
+		}
+		var quick *godeplugin.ActionButton
+		if filterID == "hidden" {
+			ctxActions = append(ctxActions, godeplugin.ContextAction{ID: "slack.unhideChannel", Label: "↩ 恢复显示", Payload: ch.ID})
+			quick = &godeplugin.ActionButton{
+				ID:      "slack.unhideChannel",
+				Label:   "恢复显示",
+				Icon:    "refresh",
 				Primary: true,
 				Payload: ch.ID,
-			},
-			ContextActions: []godeplugin.ContextAction{
-				{ID: "slack.openWorkspace", Label: "在工作台聊天", Payload: ch.ID},
-				{ID: "slack.sendMessage", Label: "快捷发消息…", Payload: ch.ID},
-				{ID: "slack.togglePin", Label: pinLabel, Payload: ch.ID},
-			},
+			}
+		} else {
+			ctxActions = append(ctxActions, godeplugin.ContextAction{ID: "slack.hideChannel", Label: "✕ 隐藏此会话", Payload: ch.ID})
+			quick = &godeplugin.ActionButton{
+				ID:      "slack.openWorkspace",
+				Label:   "直接进入聊天",
+				Icon:    "play",
+				Primary: true,
+				Payload: ch.ID,
+			}
+		}
+
+		icon := channelIcon(ch.Kind)
+		if ch.Pinned {
+			icon = "star"
+		}
+
+		items = append(items, godeplugin.ViewItem{
+			ID:             "ch:" + ch.ID,
+			Title:          formatChannelDisplay(ch),
+			Subtitle:       truncateRunes(sub, 64),
+			Badge:          badge,
+			BadgeTone:      badgeTone,
+			Icon:           icon,
+			DocumentURI:    buildSlackChannelURI(ch.ID),
+			QuickAction:    quick,
+			ContextActions: ctxActions,
 		})
 	}
 
 	res.Items = items
-	if page.HasMore && page.NextCursor != "" {
+	if page.HasMore && page.NextCursor != "" && filterID != "hidden" {
 		res.NextCursor = page.NextCursor
 	}
 	if len(items) == 0 {
+		title := "没有匹配的会话"
+		desc := "清空筛选词或点击刷新重新同步列表。"
+		if filterID == "hidden" {
+			title = "暂无已隐藏会话"
+			desc = "右键任意频道或私信选择「隐藏此会话」，即可把它从日常列表中关掉。"
+		} else if filterID == "pinned" {
+			title = "暂无置顶会话"
+			desc = "右键任意频道或私信选择「置顶到顶部」，或在工作台点置顶按钮。"
+		}
 		res.EmptyState = &godeplugin.EmptyState{
-			Title:       "没有匹配的会话",
-			Description: "清空筛选词或点击刷新重新同步频道列表。",
+			Title:       title,
+			Description: desc,
 			ActionID:    "slack.refreshCache",
 			ActionLabel: "刷新列表",
 		}
@@ -233,7 +326,7 @@ func (p *SlackPlugin) querySearchSidebar(ctx context.Context, res godeplugin.Vie
 			QuickAction: &godeplugin.ActionButton{
 				ID:      "slack.openWorkspace",
 				Label:   "在工作台定位",
-				Icon:    "chat",
+				Icon:    "play",
 				Primary: true,
 				Payload: payload,
 			},

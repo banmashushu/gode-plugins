@@ -25,6 +25,9 @@ func (p *SlackPlugin) ExecuteAction(ctx context.Context, params godeplugin.Actio
 				chID, threadTS = c, t
 			}
 		}
+		if chID != "" {
+			p.markRecent(chID)
+		}
 		p.setWorkspaceTarget(ctx, chID, threadTS)
 		return godeplugin.ActionExecuteResult{
 			OpenSurface: &godeplugin.SurfaceTarget{ProviderID: slackWorkspacePanel},
@@ -48,12 +51,76 @@ func (p *SlackPlugin) ExecuteAction(ctx context.Context, params godeplugin.Actio
 		pinned := p.togglePin(key)
 		msg := "已取消置顶"
 		if pinned {
-			msg = "已置顶到常用频道"
+			msg = "已置顶到常用列表顶部"
 		}
 		p.invalidateWorkspaceSessions()
 		return godeplugin.ActionExecuteResult{
 			RefreshView: true,
 			Toast:       msg,
+			ToastTone:   "ok",
+		}, nil
+
+	case "slack.moveUp", "slack.moveDown":
+		chID, types := splitTargetPayload(params.Payload)
+		if chID == "" {
+			return godeplugin.ActionExecuteResult{Toast: "未指定会话", ToastTone: "warn"}, nil
+		}
+		if types == "" {
+			types = "im,mpim"
+		}
+		delta := -1
+		label := "已上移一位"
+		if params.ActionID == "slack.moveDown" {
+			delta = 1
+			label = "已下移一位"
+		}
+		page, ok := p.cache.GetChannels(types)
+		if !ok {
+			var err error
+			page, err = p.cachedListChannels(ctx, types, "", 30, false)
+			if err != nil {
+				return godeplugin.ActionExecuteResult{Toast: "排序失败: " + err.Error(), ToastTone: "error"}, nil
+			}
+		}
+		org := p.organizeChannels(page, "default", false)
+		if !p.moveChannelOrder(chID, org.Channels, delta) {
+			return godeplugin.ActionExecuteResult{Toast: "已到达列表边界", ToastTone: "info"}, nil
+		}
+		p.invalidateWorkspaceSessions()
+		return godeplugin.ActionExecuteResult{
+			RefreshView: true,
+			Toast:       label,
+			ToastTone:   "ok",
+		}, nil
+
+	case "slack.hideChannel":
+		chID := strings.TrimSpace(params.Payload)
+		if chID == "" && params.DocumentURI != "" {
+			if _, c, _, err := parseSlackDocumentURI(params.DocumentURI); err == nil {
+				chID = c
+			}
+		}
+		if chID == "" {
+			return godeplugin.ActionExecuteResult{Toast: "未指定要隐藏的会话", ToastTone: "warn"}, nil
+		}
+		p.setChannelHidden(chID, true)
+		p.closeChannelInWorkspaces(chID)
+		return godeplugin.ActionExecuteResult{
+			RefreshView: true,
+			Toast:       "已隐藏该会话（可在「已隐藏」筛选中随时恢复）",
+			ToastTone:   "ok",
+		}, nil
+
+	case "slack.unhideChannel":
+		chID := strings.TrimSpace(params.Payload)
+		if chID == "" {
+			return godeplugin.ActionExecuteResult{Toast: "未指定要恢复的会话", ToastTone: "warn"}, nil
+		}
+		p.setChannelHidden(chID, false)
+		p.invalidateWorkspaceSessions()
+		return godeplugin.ActionExecuteResult{
+			RefreshView: true,
+			Toast:       "已恢复显示该会话",
 			ToastTone:   "ok",
 		}, nil
 
@@ -87,13 +154,13 @@ func (p *SlackPlugin) ExecuteAction(ctx context.Context, params godeplugin.Actio
 			return godeplugin.ActionExecuteResult{
 				OpenPromptForm: &godeplugin.PromptFormSpec{
 					Title:          "发送 Slack 消息",
-					Description:    "消息将发送到目标频道。",
+					Description:    "消息将发送到目标会话。",
 					SubmitLabel:    "发送",
 					SubmitActionID: "slack.sendMessage",
 					DocumentURI:    params.DocumentURI,
 					Payload:        chID,
 					Fields: []godeplugin.PromptFormField{
-						{Key: "channel", Label: "频道 ID", Type: "string", Default: chID, Placeholder: "例如 C0BHJGF2S", Required: true},
+						{Key: "channel", Label: "频道 / 私信 ID", Type: "string", Default: chID, Placeholder: "例如 C0BHJGF2S", Required: true},
 						{Key: "text", Label: "消息内容", Type: "multiline", Placeholder: "支持基础 Markdown 与代码块…", Required: true},
 					},
 				},
@@ -106,10 +173,12 @@ func (p *SlackPlugin) ExecuteAction(ctx context.Context, params godeplugin.Actio
 		if _, err := b.SendMessage(ctx, chID, "", text); err != nil {
 			return godeplugin.ActionExecuteResult{Toast: "发送失败: " + err.Error(), ToastTone: "error"}, nil
 		}
+		p.markRecent(chID)
 		p.cache.InvalidateChannel(chID)
 		p.invalidateWorkspaceSessions()
 		return godeplugin.ActionExecuteResult{
 			RefreshDocument: true,
+			RefreshView:     true,
 			Toast:           "消息已发送到 Slack",
 			ToastTone:       "ok",
 		}, nil
@@ -146,6 +215,7 @@ func (p *SlackPlugin) ExecuteAction(ctx context.Context, params godeplugin.Actio
 		if _, err := b.SendMessage(ctx, chID, threadTS, text); err != nil {
 			return godeplugin.ActionExecuteResult{Toast: "回复失败: " + err.Error(), ToastTone: "error"}, nil
 		}
+		p.markRecent(chID)
 		p.cache.InvalidateThread(chID, threadTS)
 		p.cache.InvalidateChannel(chID)
 		p.invalidateWorkspaceSessions()

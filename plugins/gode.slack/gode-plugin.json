@@ -1,9 +1,9 @@
 {
   "id": "gode.slack",
   "name": "Slack",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "publisher": "banmashushu",
-  "description": "在 Gode 浏览 Slack 频道、私信和 Thread 讨论串，支持跨频道搜索、发送回复、一键将讨论发给 AI 排查，并向 Gode 暴露 Slack MCP 工具。默认支持本机 Claude Code 零审批中转，也可切换原生 Slack Token 直连。",
+  "description": "纯原生 Gode Slack 插件：支持频道/私信/Thread 浏览与回复、手动排序与置顶、隐藏不关注的会话与系统提示、异步加载进度条、一键将讨论发给 AI 排查，并暴露 6 个 Slack MCP 工具。",
   "category": "collaboration",
   "tags": [
     "slack",
@@ -33,8 +33,7 @@
     "secrets:read-write",
     "workspace:read",
     "ai:invoke",
-    "mcp:register",
-    "ui:webview"
+    "mcp:register"
   ],
   "contributes": {
     "sidebarViews": [
@@ -51,23 +50,21 @@
         "location": "tab",
         "renderers": [
           {
-            "kind": "webview",
-            "entry": "ui/index.html",
-            "resources": [
-              "ui/slack.css",
-              "ui/slack.js"
-            ]
-          },
-          {
             "kind": "native"
           }
         ]
       }
     ],
+    "subscriptions": [
+      {
+        "topic": "theme.changed",
+        "scope": "window"
+      }
+    ],
     "commands": [
       {
         "id": "slack.openWorkspace",
-        "title": "Slack: 打开 Slack 工作台",
+        "title": "Slack: 打开原生 Slack 工作台",
         "category": "Slack"
       },
       {
@@ -99,7 +96,7 @@
     "settingsActions": [
       {
         "id": "slack.openWorkspace",
-        "label": "打开 Slack 工作台",
+        "label": "打开原生 Slack 工作台",
         "primary": true
       },
       {
@@ -159,7 +156,28 @@
         "label": "常用置顶频道（可选）",
         "type": "string",
         "placeholder": "例如 engineering-releases, general",
-        "description": "多个频道名称或 ID 用逗号分隔，将优先置顶显示在侧边栏和工作台"
+        "description": "多个频道名称或 ID 用逗号分隔，也可直接在界面点「置顶」维护"
+      },
+      {
+        "key": "channelOrder",
+        "label": "手动排序列表（自动维护）",
+        "type": "string",
+        "placeholder": "通过界面的「上移 / 下移」自动保存",
+        "description": "逗号分隔的频道/私信 ID，按此顺序优先排列"
+      },
+      {
+        "key": "hiddenChannels",
+        "label": "已隐藏的会话（自动维护）",
+        "type": "string",
+        "placeholder": "通过界面的「隐藏会话」自动保存",
+        "description": "逗号分隔的隐藏频道/私信 ID，可在侧栏或工作台「已隐藏」视图随时恢复"
+      },
+      {
+        "key": "hideJoinNoise",
+        "label": "自动隐藏加入/退出频道提示",
+        "type": "bool",
+        "default": "true",
+        "description": "默认过滤 has joined the channel 等系统提示消息"
       },
       {
         "key": "cacheTTLSeconds",
