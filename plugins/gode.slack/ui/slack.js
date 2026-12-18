@@ -6,6 +6,10 @@
   let hostState = null;
   let vm = null;
   let pending = false;
+  let pendingLabel = "";
+  let pendingChannelId = "";
+  let localNotice = "";
+  let localNoticeTimer = null;
 
   const ui = {
     sidebarOpen: true,
@@ -44,27 +48,53 @@
     return !hostState || hostState.busy || pending;
   }
 
-  async function sendOp(payload) {
-    if (!window.gode || isBusy()) return false;
+  function flashLocalNotice(text) {
+    localNotice = text;
+    renderBanner();
+    clearTimeout(localNoticeTimer);
+    localNoticeTimer = setTimeout(() => {
+      localNotice = "";
+      renderBanner();
+    }, 2000);
+  }
+
+  async function sendOp(payload, label) {
+    if (!window.gode) return false;
+    if (isBusy()) {
+      flashLocalNotice((pendingLabel || "正在拉取数据") + "，请稍候…");
+      return false;
+    }
     pending = true;
+    pendingLabel = label || "同步中…";
+    if (payload.op === "selectChannel" || payload.op === "openHit") {
+      pendingChannelId = payload.channelId || "";
+    }
     renderBusy();
+    renderSidebar();
     try {
       const ok = await window.gode.postMessage(payload);
       if (!ok) {
         pending = false;
+        pendingLabel = "";
+        pendingChannelId = "";
         renderBusy();
+        renderSidebar();
       }
       return ok;
     } catch {
       pending = false;
+      pendingLabel = "";
+      pendingChannelId = "";
       renderBusy();
+      renderSidebar();
       return false;
     }
   }
 
   function channelPrefix(kind) {
     if (kind === "private") return "🔒 #";
-    if (kind === "im" || kind === "mpim") return "@";
+    if (kind === "mpim") return "👥 ";
+    if (kind === "im") return "@";
     return "#";
   }
 
@@ -74,13 +104,31 @@
   }
 
   function renderBusy() {
-    $("busyBadge").hidden = !isBusy();
-    $("btnSendMsg").disabled = isBusy();
-    $("btnSendThread").disabled = isBusy();
+    const busy = isBusy();
+    const label = pendingLabel || "正在同步 Slack…";
+    $("busyBadge").hidden = !busy;
+    $("busyText").textContent = label;
+    $("loadingBar").hidden = !busy;
+    $("btnRefreshAll").classList.toggle("spinning", busy);
+    $("btnSendMsg").disabled = busy;
+    $("btnSendThread").disabled = busy;
+    const overlay = $("loadingOverlay");
+    const msgList = $("msgList");
+    if (overlay && msgList) {
+      overlay.hidden = !busy;
+      $("loadingOverlayText").textContent = label;
+      msgList.classList.toggle("is-loading", busy);
+    }
   }
 
   function renderBanner() {
     const b = $("banner");
+    if (localNotice) {
+      b.className = "banner info";
+      b.textContent = localNotice;
+      b.hidden = false;
+      return;
+    }
     if (!vm) {
       b.hidden = true;
       return;
@@ -114,7 +162,7 @@
         {
           class: "doc-tab" + (ch.id === activeId ? " active" : ""),
           type: "button",
-          onclick: () => sendOp({ op: "selectChannel", channelId: ch.id })
+          onclick: () => sendOp({ op: "selectChannel", channelId: ch.id }, `正在拉取 ${channelPrefix(ch.kind)}${ch.name}…`)
         },
         channelPrefix(ch.kind) + ch.name,
         el("span", {
@@ -122,7 +170,7 @@
           title: "关闭标签",
           onclick: ev => {
             ev.stopPropagation();
-            sendOp({ op: "closeTab", channelId: ch.id });
+            sendOp({ op: "closeTab", channelId: ch.id }, "正在切换标签…");
           }
         }, "×")
       );
@@ -159,21 +207,22 @@
       }
       for (const hit of hits) {
         const label = "#" + (hit.channelName || hit.channelId) + " · " + (hit.author || "Slack");
+        const isLoadingHit = pending && pendingChannelId === hit.channelId;
         list.append(el(
           "button",
           {
-            class: "sb-item",
+            class: "sb-item" + (isLoadingHit ? " active" : ""),
             type: "button",
-            onclick: () => sendOp({ op: "openHit", channelId: hit.channelId, threadTs: hit.threadTs || hit.ts })
+            onclick: () => sendOp({ op: "openHit", channelId: hit.channelId, threadTs: hit.threadTs || hit.ts }, `正在定位 #${hit.channelName || hit.channelId}…`)
           },
-          el("div", { class: "sb-item-row" }, el("span", null, label), el("span", { class: "msg-time" }, hit.timeText || "")),
+          el("div", { class: "sb-item-row" }, el("span", null, label), isLoadingHit ? el("span", { class: "spinner" }) : el("span", { class: "msg-time" }, hit.timeText || "")),
           el("div", { class: "sb-item-sub" }, hit.text || "")
         ));
       }
       return;
     }
 
-    const activeId = vm.activeChannel ? vm.activeChannel.id : "";
+    const activeId = pendingChannelId || (vm.activeChannel ? vm.activeChannel.id : "");
     const q = ui.localFilter.trim().toLowerCase();
     const channels = (vm.channels || []).filter(ch => {
       if (!q) return true;
@@ -186,20 +235,21 @@
     }
 
     for (const ch of channels) {
+      const isLoadingCh = pending && pendingChannelId === ch.id;
       const item = el(
         "button",
         {
           class: "sb-item" + (ch.id === activeId ? " active" : ""),
           type: "button",
-          onclick: () => sendOp({ op: "selectChannel", channelId: ch.id })
+          onclick: () => sendOp({ op: "selectChannel", channelId: ch.id }, `正在拉取 ${channelPrefix(ch.kind)}${ch.name} 的消息…`)
         },
         el(
           "div",
           { class: "sb-item-row" },
           el("span", null, channelPrefix(ch.kind) + ch.name),
-          ch.pinned ? el("span", { class: "pin-tag" }, "★") : null
+          isLoadingCh ? el("span", { class: "spinner" }) : (ch.pinned ? el("span", { class: "pin-tag" }, "★") : null)
         ),
-        el("div", { class: "sb-item-sub" }, ch.topic || ch.purpose || ch.id)
+        el("div", { class: "sb-item-sub" }, isLoadingCh ? "正在拉取最新消息…" : (ch.topic || ch.purpose || ch.id))
       );
       list.append(item);
     }
@@ -225,11 +275,22 @@
       : "提示：悬停任意消息可回复 Thread 或添加表情";
 
     const list = $("msgList");
+    const prevChannel = list.dataset.channelId || "";
+    const prevCount = Number(list.dataset.msgCount || "0");
     list.replaceChildren();
-    const msgs = vm.messages || [];
+    const rawMsgs = vm.messages || [];
+    // Display in chronological chat order (oldest top -> newest bottom).
+    const msgs = [...rawMsgs].sort((a, b) => (a.ts || "").localeCompare(b.ts || ""));
     if (!msgs.length) {
       list.append(el("div", { class: "empty-screen" }, el("p", null, "该频道暂无最近消息。")));
     } else {
+      if (vm.hasMoreMsgs) {
+        list.append(el(
+          "div",
+          { class: "load-more-wrap" },
+          el("button", { class: "pill-btn sm", type: "button", onclick: () => sendOp({ op: "loadMore" }, "正在加载更早消息…") }, "加载更早消息")
+        ));
+      }
       for (const m of msgs) {
         const isThread = vm.threadTs && (m.ts === vm.threadTs || m.threadTs === vm.threadTs);
         const footChildren = [];
@@ -239,7 +300,7 @@
             {
               class: "react-btn" + (r.mine ? " mine" : ""),
               type: "button",
-              onclick: () => sendOp({ op: "addReaction", channelId: ch.id, timestamp: m.ts, emoji: r.name })
+              onclick: () => sendOp({ op: "addReaction", channelId: ch.id, timestamp: m.ts, emoji: r.name }, `正在添加 :${r.name}: 表情…`)
             },
             `:${r.name}: ${r.count}`
           ));
@@ -253,7 +314,7 @@
               onclick: () => {
                 ui.threadOpen = true;
                 rememberUI();
-                sendOp({ op: "openThread", channelId: ch.id, threadTs: m.ts });
+                sendOp({ op: "openThread", channelId: ch.id, threadTs: m.ts }, "正在加载 Thread 回复…");
               }
             },
             `🧵 ${m.replyCount} 条回复`
@@ -272,13 +333,13 @@
               onclick: () => {
                 ui.threadOpen = true;
                 rememberUI();
-                sendOp({ op: "openThread", channelId: ch.id, threadTs: m.threadTs || m.ts });
+                sendOp({ op: "openThread", channelId: ch.id, threadTs: m.threadTs || m.ts }, "正在加载 Thread 回复…");
               }
             }, "🧵 Thread"),
             el("button", {
               class: "mini-btn",
               type: "button",
-              onclick: () => sendOp({ op: "addReaction", channelId: ch.id, timestamp: m.ts, emoji: "thumbsup" })
+              onclick: () => sendOp({ op: "addReaction", channelId: ch.id, timestamp: m.ts, emoji: "thumbsup" }, "正在添加 👍 表情…")
             }, "👍"),
             el("button", {
               class: "mini-btn",
@@ -297,14 +358,11 @@
         );
         list.append(card);
       }
-
-      if (vm.hasMoreMsgs) {
-        list.append(el(
-          "div",
-          { class: "load-more-wrap" },
-          el("button", { class: "pill-btn sm", type: "button", onclick: () => sendOp({ op: "loadMore" }) }, "加载更早消息")
-        ));
-      }
+    }
+    list.dataset.channelId = ch.id;
+    list.dataset.msgCount = String(msgs.length);
+    if (prevChannel !== ch.id || msgs.length > prevCount) {
+      requestAnimationFrame(() => { list.scrollTop = list.scrollHeight; });
     }
 
     renderThread();
@@ -365,13 +423,13 @@
     rememberUI();
     renderThread();
   });
-  $("btnRefreshAll").addEventListener("click", () => sendOp({ op: "refreshAll" }));
-  $("btnRetryConfig").addEventListener("click", () => sendOp({ op: "refreshAll" }));
-  $("btnRefreshChannel").addEventListener("click", () => sendOp({ op: "refreshChannel" }));
+  $("btnRefreshAll").addEventListener("click", () => sendOp({ op: "refreshAll" }, "正在刷新全部 Slack 数据…"));
+  $("btnRetryConfig").addEventListener("click", () => sendOp({ op: "refreshAll" }, "正在检查 Slack 连接…"));
+  $("btnRefreshChannel").addEventListener("click", () => sendOp({ op: "refreshChannel" }, "正在刷新当前频道消息…"));
   $("btnPinChannel").addEventListener("click", () => {
-    if (vm?.activeChannel) sendOp({ op: "togglePin", channelId: vm.activeChannel.id });
+    if (vm?.activeChannel) sendOp({ op: "togglePin", channelId: vm.activeChannel.id }, "正在更新置顶状态…");
   });
-  $("btnCloseThread").addEventListener("click", () => sendOp({ op: "closeThread" }));
+  $("btnCloseThread").addEventListener("click", () => sendOp({ op: "closeThread" }, "正在关闭 Thread…"));
 
   $("btnCopyContextAI").addEventListener("click", () => {
     if (!vm?.activeChannel) return;
@@ -386,7 +444,10 @@
   });
 
   document.querySelectorAll(".sb-tab").forEach(btn => {
-    btn.addEventListener("click", () => sendOp({ op: "switchTab", tab: btn.dataset.tab }));
+    btn.addEventListener("click", () => {
+      const labelMap = { channels: "正在加载频道列表…", dms: "正在加载私信列表…", search: "切换到搜索…" };
+      sendOp({ op: "switchTab", tab: btn.dataset.tab }, labelMap[btn.dataset.tab] || "正在切换…");
+    });
   });
 
   $("sbSearch").addEventListener("input", e => {
@@ -396,7 +457,8 @@
   $("sbSearch").addEventListener("keydown", e => {
     if (e.key === "Enter" && vm && vm.tab === "search") {
       e.preventDefault();
-      sendOp({ op: "search", query: e.target.value.trim() });
+      const q = e.target.value.trim();
+      sendOp({ op: "search", query: q }, `正在跨频道搜索 "${q}"…`);
     }
   });
 
@@ -406,7 +468,7 @@
     if (!text || !vm?.activeChannel) return;
     input.value = "";
     window.gode?.setDraft?.(false);
-    sendOp({ op: "sendMessage", channelId: vm.activeChannel.id, text });
+    sendOp({ op: "sendMessage", channelId: vm.activeChannel.id, text }, "正在发送消息到 Slack…");
   }
   $("btnSendMsg").addEventListener("click", submitChannelMessage);
   $("composerInput").addEventListener("input", e => {
@@ -425,7 +487,7 @@
     if (!text || !vm?.activeChannel || !vm?.threadTs) return;
     input.value = "";
     window.gode?.setDraft?.(false);
-    sendOp({ op: "sendMessage", channelId: vm.activeChannel.id, threadTs: vm.threadTs, text });
+    sendOp({ op: "sendMessage", channelId: vm.activeChannel.id, threadTs: vm.threadTs, text }, "正在回复 Thread…");
   }
   $("btnSendThread").addEventListener("click", submitThreadReply);
   $("threadInput").addEventListener("keydown", e => {
@@ -446,6 +508,8 @@
       if (state.data) {
         vm = state.data;
         pending = false;
+        pendingLabel = "";
+        pendingChannelId = "";
       }
       renderAll();
     });

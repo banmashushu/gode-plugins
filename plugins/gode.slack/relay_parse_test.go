@@ -85,3 +85,30 @@ func TestParseRelaySearchAndPermalink(t *testing.T) {
 		t.Fatalf("unexpected permalink parse: ok=%v ch=%q msg=%q thread=%q", ok, chID, msgTS, threadTS)
 	}
 }
+
+func TestParseGroupDMMembersAndTrailingReactions(t *testing.T) {
+	rawCh := `{"result":"## My Channels\n\n### Group DM\n- **ID:** C09C8U6RVH9\n- **Type:** Group DM\n- **Members:** Group messaging with: @hongwei.zhang, @chuan.zhang, @wei.li1\n- **Archived:** No\n\n### DM with Edward Tan\n- **ID:** D0CU1NC3U72\n- **Type:** Direct Message\n- **Archived:** No\n"}`
+	chPage := parseRelayChannels(rawCh)
+	if len(chPage.Channels) != 2 {
+		t.Fatalf("expected 2 DM entries, got %d", len(chPage.Channels))
+	}
+	if chPage.Channels[0].Name != "hongwei.zhang, chuan.zhang, wei.li1" || chPage.Channels[0].Kind != "mpim" {
+		t.Fatalf("unexpected Group DM channel: %+v", chPage.Channels[0])
+	}
+	if chPage.Channels[1].Name != "Edward Tan" || chPage.Channels[1].Kind != "im" {
+		t.Fatalf("unexpected 1v1 DM channel: %+v", chPage.Channels[1])
+	}
+
+	rawMsg := `{"messages":"=== Message from Hongwei Zhang (U1) at 2025-08-28 11:20:00 ===\nMessage TS: 1756351200.000100\n> 中午我们一块去吃个饭吧\nReactions: ok_hand (1)\n"}`
+	msgPage := parseRelayMessages(rawMsg, "C09C8U6RVH9")
+	if len(msgPage.Messages) != 1 {
+		t.Fatalf("expected 1 message, got %d", len(msgPage.Messages))
+	}
+	m := msgPage.Messages[0]
+	if m.Text != "中午我们一块去吃个饭吧" {
+		t.Fatalf("expected trailing Reactions stripped from text, got %q", m.Text)
+	}
+	if len(m.Reactions) != 1 || m.Reactions[0].Name != "ok_hand" || m.Reactions[0].Count != 1 {
+		t.Fatalf("expected parsed ok_hand reaction, got %+v", m.Reactions)
+	}
+}

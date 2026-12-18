@@ -142,7 +142,11 @@ func parseRelayChannels(payload string) ChannelPage {
 			flush()
 			heading := strings.TrimSpace(strings.TrimPrefix(line, "### "))
 			name := strings.TrimPrefix(strings.TrimPrefix(heading, "#"), "@")
-			cur = &Channel{Name: strings.TrimSpace(name)}
+			name = strings.TrimSpace(name)
+			if strings.HasPrefix(strings.ToLower(name), "dm with ") {
+				name = strings.TrimSpace(name[len("dm with "):])
+			}
+			cur = &Channel{Name: name}
 			continue
 		}
 		if strings.HasPrefix(line, "---") {
@@ -170,8 +174,20 @@ func parseRelayChannels(payload string) ChannelPage {
 			case "archived":
 				cur.IsArchived = strings.EqualFold(val, "yes") || strings.EqualFold(val, "true")
 			case "members":
-				if n, err := strconv.Atoi(strings.Fields(val)[0]); err == nil {
-					cur.NumMembers = n
+				if fields := strings.Fields(val); len(fields) > 0 {
+					if n, err := strconv.Atoi(fields[0]); err == nil {
+						cur.NumMembers = n
+						continue
+					}
+				}
+				members := formatGroupDMMembers(val)
+				if members != "" {
+					if cur.Topic == "" {
+						cur.Topic = members
+					}
+					if cur.Name == "" || strings.EqualFold(cur.Name, "group dm") || strings.EqualFold(cur.Name, "mpim") {
+						cur.Name = members
+					}
 				}
 			}
 			continue
@@ -308,6 +324,11 @@ func parseRelayMessages(payload string, fallbackChannelID string) MessagePage {
 				cur.Reactions = parseReactionSummary(val)
 				continue
 			}
+		}
+		if strings.HasPrefix(strings.ToLower(trimmed), "reactions:") {
+			_, val, _ := strings.Cut(trimmed, ":")
+			cur.Reactions = append(cur.Reactions, parseReactionSummary(val)...)
+			continue
 		}
 		if trimmed != "" && !strings.HasPrefix(trimmed, "---") {
 			if strings.Contains(strings.ToLower(trimmed), "cursor:") {
@@ -548,11 +569,32 @@ func channelPrefix(kind string) string {
 	}
 }
 
+func formatGroupDMMembers(raw string) string {
+	s := strings.TrimSpace(raw)
+	for _, prefix := range []string{"Group messaging with:", "group messaging with:", "Members:"} {
+		if strings.HasPrefix(s, prefix) {
+			s = strings.TrimSpace(s[len(prefix):])
+			break
+		}
+	}
+	parts := strings.Split(s, ",")
+	names := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(p), "@"))
+		if p != "" {
+			names = append(names, p)
+		}
+	}
+	return strings.Join(names, ", ")
+}
+
 func formatChannelDisplay(ch Channel) string {
 	switch ch.Kind {
 	case "private":
 		return "🔒 #" + ch.Name
-	case "im", "mpim":
+	case "mpim":
+		return "👥 " + ch.Name
+	case "im":
 		return "@" + ch.Name
 	default:
 		return "#" + ch.Name

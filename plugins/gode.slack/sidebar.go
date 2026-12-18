@@ -104,10 +104,11 @@ func (p *SlackPlugin) queryChannelsSidebar(ctx context.Context, res godeplugin.V
 			Subtitle:  "完整聊天流 · Thread 抽屉 · 发消息 · 一键发给 AI",
 			Badge:     "工作台",
 			BadgeTone: "accent",
-			Icon:      "layout",
+			Icon:      "chat",
 			QuickAction: &godeplugin.ActionButton{
 				ID:      "slack.openWorkspace",
-				Label:   "打开",
+				Label:   "打开工作台",
+				Icon:    "play",
 				Primary: true,
 			},
 		})
@@ -145,9 +146,16 @@ func (p *SlackPlugin) queryChannelsSidebar(ctx context.Context, res godeplugin.V
 			BadgeTone:   badgeTone,
 			Icon:        channelIcon(ch.Kind),
 			DocumentURI: buildSlackChannelURI(ch.ID),
+			QuickAction: &godeplugin.ActionButton{
+				ID:      "slack.openWorkspace",
+				Label:   "在工作台聊天",
+				Icon:    "chat",
+				Primary: true,
+				Payload: ch.ID,
+			},
 			ContextActions: []godeplugin.ContextAction{
-				{ID: "slack.openWorkspace", Label: "在工作台打开", Payload: ch.ID},
-				{ID: "slack.sendMessage", Label: "发送消息…", Payload: ch.ID},
+				{ID: "slack.openWorkspace", Label: "在工作台聊天", Payload: ch.ID},
+				{ID: "slack.sendMessage", Label: "快捷发消息…", Payload: ch.ID},
 				{ID: "slack.togglePin", Label: pinLabel, Payload: ch.ID},
 			},
 		})
@@ -222,6 +230,13 @@ func (p *SlackPlugin) querySearchSidebar(ctx context.Context, res godeplugin.Vie
 			BadgeTone:   "accent",
 			Icon:        "search",
 			DocumentURI: uri,
+			QuickAction: &godeplugin.ActionButton{
+				ID:      "slack.openWorkspace",
+				Label:   "在工作台定位",
+				Icon:    "chat",
+				Primary: true,
+				Payload: payload,
+			},
 			ContextActions: []godeplugin.ContextAction{
 				{ID: "slack.openWorkspace", Label: "在工作台定位", Payload: payload},
 				{ID: "slack.sendToAI", Label: "发给 AI 分析", Payload: payload},
@@ -241,10 +256,10 @@ func (p *SlackPlugin) querySearchSidebar(ctx context.Context, res godeplugin.Vie
 func channelIcon(kind string) string {
 	switch kind {
 	case "private":
-		return "lock"
+		return "pin"
 	case "im", "mpim":
-		return "user"
+		return "chat"
 	default:
-		return "hash"
+		return "folder"
 	}
 }

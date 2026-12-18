@@ -19,7 +19,7 @@ https://raw.githubusercontent.com/banmashushu/gode-plugins/main/index.json
 | [Atlassian Cloud](plugins/gode.atlassian/README.md) | Jira 工单、Confluence 文档、工时与排期 | 已上架 · [v0.3.2](https://github.com/banmashushu/gode-plugins/releases/tag/atlassian-v0.3.2) · [注册分片](registry/gode.atlassian.json) |
 | [Spreadsheet](plugins/gode.spreadsheet/README.md) | CSV、TSV 和多工作表 XLSX 的原生网格编辑 | 已上架 · [v0.2.0](https://github.com/banmashushu/gode-plugins/releases/tag/spreadsheet-v0.2.0) · [注册分片](registry/gode.spreadsheet.json) |
 | [Diagram Canvas](plugins/gode.canvas/README.md) | `.drawing` 离线画布、原生备选界面和项目面板 | 已上架 · [v0.1.0](https://github.com/banmashushu/gode-plugins/releases/tag/canvas-v0.1.0) · [注册分片](registry/gode.canvas.json) |
-| [Slack](plugins/gode.slack/README.md) | 频道/私信/Thread 浏览与回复、三级自适应工作台、AI 排查联动与 MCP 工具 | 已上架 · [v0.1.2](https://github.com/banmashushu/gode-plugins/releases/tag/slack-v0.1.2) · [注册分片](registry/gode.slack.json) |
+| [Slack](plugins/gode.slack/README.md) | 频道/私信/Thread 浏览与回复、三级自适应工作台、AI 排查联动与 MCP 工具 | 已上架 · [v0.1.3](https://github.com/banmashushu/gode-plugins/releases/tag/slack-v0.1.3) · [注册分片](registry/gode.slack.json) |
 
 Spreadsheet 和 Diagram Canvas 需要 [Gode v0.7.16](https://github.com/banmashushu/gode/releases/tag/v0.7.16) 或更高版本。在「设置 → 插件市场 → 发现市场」点击「刷新市场」，搜索插件名并安装。右键文件选择「打开方式」即可使用。
 

@@ -145,12 +145,55 @@ button, input, textarea { font-family: inherit; color: inherit; }
   font-weight: 600;
 }
 .busy-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: 11px;
   padding: 2px 8px;
   border-radius: 99px;
   background: var(--accent-soft);
   color: var(--accent);
   font-weight: 600;
+}
+.spinner {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  animation: slack-spin 0.7s linear infinite;
+  flex-shrink: 0;
+}
+.spinner.lg {
+  width: 18px;
+  height: 18px;
+  border-width: 2.2px;
+}
+@keyframes slack-spin {
+  to { transform: rotate(360deg); }
+}
+.loading-bar {
+  height: 2px;
+  width: 100%;
+  background: var(--accent-soft);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.loading-bar-inner {
+  height: 100%;
+  width: 38%;
+  background: var(--accent);
+  border-radius: 99px;
+  animation: slack-slide 1.15s ease-in-out infinite;
+}
+@keyframes slack-slide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(310%); }
+}
+.icon-btn.spinning {
+  color: var(--accent);
+  animation: slack-spin 0.9s linear infinite;
 }
 .icon-btn {
   width: 26px;
@@ -220,7 +263,7 @@ button, input, textarea { font-family: inherit; color: inherit; }
 }
 
 .sidebar {
-  width: 246px;
+  width: 216px;
   background: var(--frame-bg);
   border-right: 1px solid var(--border);
   display: flex;
@@ -352,11 +395,32 @@ button, input, textarea { font-family: inherit; color: inherit; }
   overflow: hidden;
 }
 .stream-col {
+  position: relative;
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
+}
+.loading-overlay {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 14px;
+  margin: 10px 14px 0;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  border: 1px solid var(--selected-border);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.msg-list.is-loading {
+  opacity: 0.55;
+  pointer-events: none;
+  transition: opacity 0.15s;
 }
 .msg-list {
   flex: 1;

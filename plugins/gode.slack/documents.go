@@ -43,6 +43,8 @@ func (p *SlackPlugin) OpenDocument(ctx context.Context, params godeplugin.Docume
 	if err != nil {
 		return godeplugin.DocumentView{}, err
 	}
+	// If the Slack workbench panel is already open, sync it to this conversation as well.
+	p.setWorkspaceTarget(ctx, channelID, threadTS)
 	if kind == "thread" {
 		return p.openThreadDocument(ctx, channelID, threadTS, params.Refresh)
 	}

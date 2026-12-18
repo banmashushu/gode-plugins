@@ -14,12 +14,13 @@
       <div class="tabs" id="openTabs" role="tablist" aria-label="已打开 Slack 频道"></div>
       <div class="topbar-right">
         <span id="modeBadge" class="mode-badge"></span>
-        <span id="busyBadge" class="busy-badge" hidden>同步中…</span>
+        <span id="busyBadge" class="busy-badge" hidden><span class="spinner"></span><span id="busyText">同步中…</span></span>
         <button id="btnToggleSidebar" class="icon-btn active" type="button" title="显示或隐藏左侧频道列表" aria-label="切换列表">◧</button>
         <button id="btnToggleThread" class="icon-btn active" type="button" title="显示或隐藏右侧 Thread 面板" aria-label="切换 Thread">◨</button>
         <button id="btnRefreshAll" class="icon-btn" type="button" title="清空缓存并刷新" aria-label="刷新">↻</button>
       </div>
     </header>
+    <div id="loadingBar" class="loading-bar" hidden><div class="loading-bar-inner"></div></div>
 
     <div id="banner" class="banner" role="status" aria-live="polite" hidden></div>
 
@@ -63,6 +64,10 @@
 
           <div class="channel-split">
             <div class="stream-col">
+              <div id="loadingOverlay" class="loading-overlay" hidden>
+                <span class="spinner lg"></span>
+                <span id="loadingOverlayText">正在拉取消息…</span>
+              </div>
               <div id="msgList" class="msg-list"></div>
               <div class="composer-wrap">
                 <div class="composer">
