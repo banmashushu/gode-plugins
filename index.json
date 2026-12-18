@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-18T09:48:11Z",
+  "generatedAt": "2026-12-18T10:11:37Z",
   "plugins": [
     {
       "id": "gode.atlassian",
@@ -425,8 +425,65 @@
       ],
       "summary": "纯原生 Gode Slack 插件：支持频道/私信/Thread 浏览与回复、手动排序与置顶、隐藏不关注的会话与系统提示、异步加载进度条、一键将讨论发给 AI 排查，并暴露 6 个 Slack MCP 工具。",
       "homepage": "https://github.com/banmashushu/gode-plugins",
-      "latest": "0.1.8",
+      "latest": "0.1.9",
       "versions": [
+        {
+          "version": "0.1.9",
+          "protocolVersion": 1,
+          "permissions": [
+            "network:https://slack.com",
+            "network:https://*.slack.com",
+            "secrets:read-write",
+            "workspace:read",
+            "ai:invoke",
+            "mcp:register"
+          ],
+          "artifacts": {
+            "darwin-arm64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.9/gode-plugin-slack_0.1.9_darwin-arm64.tar.gz",
+              "sha256": "9b43960d5f2cb02ecd5fd75495db157d5b21042f9741512f29d0ba5aada67f33",
+              "size": 2957824
+            },
+            "darwin-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.9/gode-plugin-slack_0.1.9_darwin-amd64.tar.gz",
+              "sha256": "f3859d04697f048262f2b23e1f1182248c8b8e80e5d4c50064d337b402ffd7cc",
+              "size": 3169832
+            },
+            "linux-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.9/gode-plugin-slack_0.1.9_linux-amd64.tar.gz",
+              "sha256": "4d506c4951d1a8a4d8144e9c06b44ce76c85bcbd53f6acf7e14200a442012e3b",
+              "size": 3128339
+            },
+            "linux-arm64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.9/gode-plugin-slack_0.1.9_linux-arm64.tar.gz",
+              "sha256": "51fe3a989329aaf9129a35a7d973f7e17d5103e2f01889268c713e2202f3e8ee",
+              "size": 2853726
+            },
+            "windows-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/slack-v0.1.9/gode-plugin-slack_0.1.9_windows-amd64.zip",
+              "sha256": "11ebad502cdfad9f808661082203da10bb367328142b7d41f9595229180b6589",
+              "size": 3188687
+            }
+          },
+          "capabilityProfile": {
+            "providers": [
+              {
+                "point": "panel",
+                "id": "slack_workspace",
+                "alternatives": [
+                  [
+                    "panel/1",
+                    "surface/1",
+                    "ui.native/1",
+                    "ui.widgets/1"
+                  ]
+                ]
+              }
+            ],
+            "legacy": true
+          },
+          "minGodeVersion": ">=0.7.20"
+        },
         {
           "version": "0.1.8",
           "protocolVersion": 1,
