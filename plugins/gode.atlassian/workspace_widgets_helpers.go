@@ -181,3 +181,28 @@ func sidebarCountBadge(query string, count int) godeplugin.Node {
 		},
 	}
 }
+
+func cacheStatusBadge(status string) *godeplugin.Node {
+	switch status {
+	case "hit":
+		return &godeplugin.Node{
+			ID:    "swr_badge",
+			Type:  "badge",
+			Props: godeplugin.NodeProps{Text: "⚡ 已缓存", Tone: "success"},
+		}
+	case "syncing":
+		return &godeplugin.Node{
+			ID:    "swr_badge",
+			Type:  "badge",
+			Props: godeplugin.NodeProps{Text: "↻ 后台同步中", Tone: "accent"},
+		}
+	case "partial":
+		return &godeplugin.Node{
+			ID:    "swr_badge",
+			Type:  "badge",
+			Props: godeplugin.NodeProps{Text: "加载详情中…", Tone: "warning"},
+		}
+	default:
+		return nil
+	}
+}

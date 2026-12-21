@@ -240,8 +240,9 @@ func jiraItem(cl *CloudClient, iss JiraIssue) godeplugin.ViewItem {
 	return godeplugin.ViewItem{
 		ID: "jira:" + iss.Key, Title: iss.Key + " " + f.Summary, Subtitle: strings.Join(parts, " · "), Badge: f.Status.Name,
 		BadgeTone: statusTone(f.Status.StatusCategory.Key), Icon: "issue", DocumentURI: pluginRoot + "jira/" + iss.Key,
+		ClickAction: &godeplugin.ActionButton{ID: "open_workspace", Label: "在工作台打开", Payload: iss.Key},
 		ContextActions: []godeplugin.ContextAction{
-			{ID: "open_workspace", Label: "在父子任务工作台打开", Payload: iss.Key},
+			{ID: "open_legacy_issue", Label: "在新标签页打开旧版详情", Payload: iss.Key},
 			{ID: "run_task", Label: "一键执行任务...", Icon: "play", Payload: iss.Key},
 			{ID: "send_to_ai", Label: "发送到 AI 对话", Icon: "chat", Payload: iss.Key},
 			{ID: "copy_branch", Label: "复制建议分支名", Payload: iss.Key + "|" + f.Summary},
@@ -388,6 +389,7 @@ func (p *AtlassianPlugin) jiraSidebarChildren(ctx context.Context, cl *CloudClie
 		res.NextCursor = page.NextPageToken
 	}
 	now := time.Now()
+	cl.jiraCache.putRawSummaries(page.Issues, now)
 	for _, iss := range page.Issues {
 		if iss.Key != "" {
 			res.Items = append(res.Items, jiraChildTreeItem(cl, iss, now))
@@ -419,6 +421,12 @@ func (p *AtlassianPlugin) jiraSidebar(ctx context.Context, cl *CloudClient, defa
 		err = cl.doJSON(ctx, http.MethodPost, "/rest/api/3/search/jql", payload, &page)
 	}
 	res.Controls = cl.sidebar.jiraControls(page.Issues)
+	if err == nil {
+		cl.jiraCache.putRawSummaries(page.Issues, now)
+		if req.Cursor == "" && len(req.Options.Facets) == 0 && (req.Options.Sort == "" || req.Options.Sort == "smart") {
+			cl.jiraCache.putRawList(req.FilterID, req.Query, page.Issues, smart, now)
+		}
+	}
 	if err == nil && req.FilterID == "my_open" && req.Query == "" && len(req.Options.Facets) == 0 && req.Cursor == "" {
 		cl.sidebar.mu.Lock()
 		cl.sidebar.myKeys = nil

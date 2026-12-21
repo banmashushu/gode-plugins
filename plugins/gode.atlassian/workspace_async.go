@@ -175,32 +175,26 @@ func (s *jiraWorkspaceSession) nextSidebarSeq() uint64 {
 }
 
 func (s *jiraWorkspaceSession) loadInitialParallel(ctx context.Context, targetKey string) {
+	s.loadInitialParallelForSeq(ctx, targetKey, s.nextSidebarSeq(), s.nextSelectSeq())
+}
+
+func (s *jiraWorkspaceSession) loadInitialParallelForSeq(ctx context.Context, targetKey string, sbSeq, selSeq uint64) {
 	cl, _, _ := s.plugin.getClient()
 	if cl == nil || !cl.Configured() {
 		return
 	}
-	sbSeq := s.nextSidebarSeq()
-	selSeq := s.nextSelectSeq()
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		meCtx, cancelMe := context.WithTimeout(ctx, 3*time.Second)
-		defer cancelMe()
-		if u, err := cl.Myself(meCtx); err == nil {
-			s.mu.Lock()
-			if !s.closed {
-				s.me = u
-			}
-			s.mu.Unlock()
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		_ = s.reloadSidebarForSeq(ctx, sbSeq)
-	}()
-	wg.Wait()
+	// Fast path: seed sidebar from L1 shared cache (populated by left Atlassian sidebar)
+	// and seed target issue from L3/L2 cache immediately before any network calls.
+	now := time.Now()
+	s.mu.Lock()
+	filterID, query := s.filterID, s.query
+	s.mu.Unlock()
+	listFresh := false
+	if cachedList, freshness := cl.jiraCache.getList(filterID, query, now); freshness != cacheMiss {
+		s.applySidebarItems(cachedList, sbSeq)
+		listFresh = freshness == cacheFresh
+	}
 
 	key := strings.ToUpper(strings.TrimSpace(targetKey))
 	if key == "" {
@@ -210,12 +204,166 @@ func (s *jiraWorkspaceSession) loadInitialParallel(ctx context.Context, targetKe
 		}
 		s.mu.Unlock()
 	}
+
+	detailFresh := false
 	if key != "" {
-		_ = s.selectIssueForSeq(ctx, key, selSeq)
+		if cached, freshness := cl.jiraCache.getDetail(key, now); freshness != cacheMiss {
+			status := "hit"
+			if freshness == cacheStale {
+				status = "syncing"
+			}
+			s.applyIssueDetail(cached, selSeq, status)
+			detailFresh = freshness == cacheFresh
+		} else if sum, ok := cl.jiraCache.getSummary(key, now); ok {
+			s.applyIssueDetail(partialDetailFromSummary(sum, cl.SiteURL), selSeq, "partial")
+		}
+	}
+
+	var wg sync.WaitGroup
+	if me, ok := cl.jiraCache.getMe(); ok {
+		s.mu.Lock()
+		if !s.closed {
+			s.me = me
+		}
+		s.mu.Unlock()
+	} else {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			meCtx, cancelMe := context.WithTimeout(ctx, 3*time.Second)
+			defer cancelMe()
+			if u, err := cl.Myself(meCtx); err == nil {
+				cl.jiraCache.putMe(u)
+				s.mu.Lock()
+				if !s.closed {
+					s.me = u
+				}
+				s.mu.Unlock()
+			}
+		}()
+	}
+	if !listFresh {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = s.reloadSidebarForSeq(ctx, sbSeq, false)
+		}()
+	}
+	if key != "" && !detailFresh {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = s.selectIssueForSeq(ctx, key, selSeq)
+		}()
+	}
+	wg.Wait()
+
+	// If no targetKey was known until the sidebar loaded, select the first issue now.
+	if key == "" {
+		s.mu.Lock()
+		if len(s.sidebar) > 0 {
+			key = s.sidebar[0].Key
+		}
+		s.mu.Unlock()
+		if key != "" {
+			if cached, freshness := cl.jiraCache.getDetail(key, time.Now()); freshness == cacheFresh {
+				s.applyIssueDetail(cached, selSeq, "hit")
+			} else {
+				_ = s.selectIssueForSeq(ctx, key, selSeq)
+			}
+		}
 	}
 }
 
+func (s *jiraWorkspaceSession) clearPendingLoadOnCacheHit() {
+	s.mu.Lock()
+	if !s.mutating {
+		s.loadingSeq++
+		s.loading = false
+		s.loadingLabel = ""
+	}
+	s.mu.Unlock()
+}
+
+func (s *jiraWorkspaceSession) selectIssueWithSWR(ctx context.Context, rawKey string, force, notifyNow bool) {
+	key := strings.ToUpper(strings.TrimSpace(rawKey))
+	if !jiraKeyExactRe.MatchString(key) {
+		s.setError("无效的工单号")
+		if notifyNow {
+			s.invalidateHost()
+		}
+		return
+	}
+	cl, _, _ := s.plugin.getClient()
+	if cl == nil || !cl.Configured() {
+		s.setError("请先在 Atlassian 侧边栏或插件设置中完成登录")
+		if notifyNow {
+			s.invalidateHost()
+		}
+		return
+	}
+	s.setNotice("", "")
+	selSeq := s.nextSelectSeq()
+	now := time.Now()
+
+	if !force {
+		if cached, freshness := cl.jiraCache.getDetail(key, now); freshness == cacheFresh {
+			s.clearPendingLoadOnCacheHit()
+			s.applyIssueDetail(cached, selSeq, "hit")
+			if notifyNow {
+				s.invalidateHost()
+			}
+			return
+		} else if freshness == cacheStale {
+			// Stale-While-Revalidate: show cached detail in 0ms, quietly refresh in background.
+			s.clearPendingLoadOnCacheHit()
+			s.applyIssueDetail(cached, selSeq, "syncing")
+			if notifyNow {
+				s.invalidateHost()
+			}
+			s.runSilentRevalidate(ctx, func(runCtx context.Context) {
+				_ = s.selectIssueForSeq(runCtx, key, selSeq)
+			})
+			return
+		} else if sum, ok := cl.jiraCache.getSummary(key, now); ok {
+			// Cold miss with L2 summary: paint header card immediately while loading body.
+			s.applyIssueDetail(partialDetailFromSummary(sum, cl.SiteURL), selSeq, "partial")
+		}
+	}
+
+	s.runAsyncOrSync(ctx, "正在加载 "+key+"…", notifyNow, false, func(runCtx context.Context, _ uint64) {
+		_ = s.selectIssueForSeq(runCtx, key, selSeq)
+	})
+}
+
+func (s *jiraWorkspaceSession) runSilentRevalidate(ctx context.Context, fn func(context.Context)) {
+	if !s.plugin.eventsEnabled() {
+		fn(ctx)
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	baseCtx := s.sessionCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	s.mu.Unlock()
+
+	go func() {
+		bgCtx, cancel := context.WithTimeout(baseCtx, 25*time.Second)
+		defer cancel()
+		fn(bgCtx)
+		s.invalidateHost()
+	}()
+}
+
 func (s *jiraWorkspaceSession) refreshAllParallel(ctx context.Context, activeKey string, expandedKeys []string) error {
+	if cl, _, _ := s.plugin.getClient(); cl != nil {
+		cl.jiraCache.invalidateAll()
+	}
 	sbSeq := s.nextSidebarSeq()
 	selSeq := uint64(0)
 	if strings.TrimSpace(activeKey) != "" {
@@ -241,7 +389,7 @@ func (s *jiraWorkspaceSession) refreshAllParallel(ctx context.Context, activeKey
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		recordErr(s.reloadSidebarForSeq(ctx, sbSeq))
+		recordErr(s.reloadSidebarForSeq(ctx, sbSeq, true))
 	}()
 
 	if key := strings.TrimSpace(activeKey); key != "" {
@@ -309,6 +457,10 @@ func (s *jiraWorkspaceSession) refreshAfterMutationParallel(ctx context.Context,
 	}
 	s.mu.Unlock()
 
+	if cl, _, _ := s.plugin.getClient(); cl != nil {
+		cl.jiraCache.invalidateIssue(mutatedKey, parentKey, activeKey)
+	}
+
 	var wg sync.WaitGroup
 	if targetKey != "" {
 		wg.Add(1)
@@ -320,7 +472,7 @@ func (s *jiraWorkspaceSession) refreshAfterMutationParallel(ctx context.Context,
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_ = s.reloadSidebarForSeq(ctx, sbSeq)
+		_ = s.reloadSidebarForSeq(ctx, sbSeq, true)
 	}()
 	wg.Wait()
 }

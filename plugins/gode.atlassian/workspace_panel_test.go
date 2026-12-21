@@ -414,8 +414,8 @@ func TestJiraWorkspaceNativeWidgetsLifecycleAndMutations(t *testing.T) {
 		if err := godeplugin.ValidateViewWithCapabilities(vr, caps); err != nil {
 			t.Fatalf("ValidateViewWithCapabilities(widgets) failed: %v", err)
 		}
-		if vr.Root == nil || vr.Root.Type != "split" {
-			t.Fatalf("expected split root for ui.widgets/1 view, got %+v", vr.Root)
+		if vr.Root == nil || (vr.Root.Type != "column" && vr.Root.Type != "split") {
+			t.Fatalf("expected column or split root for ui.widgets/1 view, got %+v", vr.Root)
 		}
 		return vr
 	}
@@ -447,6 +447,15 @@ func TestJiraWorkspaceNativeWidgetsLifecycleAndMutations(t *testing.T) {
 			t.Fatalf("Event(%s) failed: %v", opID, err)
 		}
 		return readView()
+	}
+
+	// 0. Default layout is single-column wide; toggle_sidebar opens split view with embedded tree.
+	if vr0 := readView(); vr0.Root.Type != "column" {
+		t.Fatalf("expected default single-column wide layout, got %s", vr0.Root.Type)
+	}
+	vrSplit := dispatch("op-sb", "toggle_sidebar", "activate", nil)
+	if vrSplit.Root.Type != "split" {
+		t.Fatalf("expected split layout after toggle_sidebar, got %s", vrSplit.Root.Type)
 	}
 
 	// 1. Expand parent node in left tree.
@@ -830,18 +839,28 @@ func TestJiraWorkspaceUXOptimizationsEndToEnd(t *testing.T) {
 		return er
 	}
 
-	// 1. Initial view has ViewVersion == 1, sidebar count badge, and required-field transition button "完成 → 已完成…".
+	// 1. Initial view has ViewVersion == 1 and required-field transition button "完成 → 已完成…".
 	vr := getView(3)
 	if vr.ViewVersion != 1 {
 		t.Fatalf("want initial ViewVersion=1, got %d", vr.ViewVersion)
 	}
 	raw, _ := json.Marshal(vr)
-	if !strings.Contains(string(raw), "1 条") || !strings.Contains(string(raw), "完成 → 已完成…") {
-		t.Fatalf("expected sidebar count badge and required-field transition button: %s", string(raw))
+	if !strings.Contains(string(raw), "toggle_sidebar") || !strings.Contains(string(raw), "完成 → 已完成…") {
+		t.Fatalf("expected sidebar toggle and required-field transition button: %s", string(raw))
+	}
+	// Expand embedded sidebar to test sidebar count badge, search_input, and issue_tree.
+	er := sendEv(301, "op-open-sb", vr.ViewVersion, "toggle_sidebar", "activate", `{}`)
+	if er.Refresh != "view" {
+		t.Fatalf("expected Refresh=view on toggle_sidebar, got %+v", er)
+	}
+	vr = getView(302)
+	raw, _ = json.Marshal(vr)
+	if !strings.Contains(string(raw), "1 条") {
+		t.Fatalf("expected sidebar count badge after expanding sidebar: %s", string(raw))
 	}
 
 	// 2. Typing into draft inputs returns Refresh: "none" and keeps ViewVersion unchanged.
-	er := sendEv(4, "op-search-draft", vr.ViewVersion, "search_input", "change", `{"value":"foo"}`)
+	er = sendEv(4, "op-search-draft", vr.ViewVersion, "search_input", "change", `{"value":"foo"}`)
 	if er.Refresh != "none" || er.ViewVersion != vr.ViewVersion {
 		t.Fatalf("expected Refresh=none for search_input change, got %+v", er)
 	}

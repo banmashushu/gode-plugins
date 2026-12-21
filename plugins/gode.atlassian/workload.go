@@ -168,7 +168,11 @@ func (w *workload) search(ctx context.Context, cl *CloudClient, cfg workloadConf
 }
 
 func (w *workload) addIssue(cfg workloadConfig, startField, key string, fields map[string]json.RawMessage) error {
-	task := godeplugin.ScheduleTask{ID: key, DocumentURI: pluginRoot + "jira/" + key}
+	task := godeplugin.ScheduleTask{
+		ID:          key,
+		DocumentURI: pluginRoot + "jira/" + key,
+		ClickAction: &godeplugin.ActionButton{ID: "open_workspace", Label: "在工作台登记工时", Payload: key + "|worklog"},
+	}
 	var estimate, spent *int64
 	var status struct {
 		Name           string
@@ -195,7 +199,12 @@ func (w *workload) addIssue(cfg workloadConfig, startField, key string, fields m
 	}
 	pending := func(reason string) {
 		w.Pending = append(w.Pending, godeplugin.LinkedItem{
-			ID: key, Title: task.Title, DocumentURI: task.DocumentURI, Subtitle: reason,
+			ID:          key,
+			Title:       task.Title,
+			DocumentURI: task.DocumentURI,
+			ClickAction: &godeplugin.ActionButton{ID: "open_workspace", Label: "在工作台补全", Payload: key + "|worklog"},
+			Subtitle:    reason,
+			SidebarTab:  "jira",
 		})
 	}
 	start, startErr := time.Parse(time.DateOnly, task.StartDate)

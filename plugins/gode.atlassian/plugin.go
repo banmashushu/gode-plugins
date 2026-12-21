@@ -25,6 +25,7 @@ type AtlassianPlugin struct {
 	mu                sync.RWMutex
 	server            *godeplugin.Server
 	hasEvents         bool
+	hasAction         bool
 	client            *CloudClient
 	authMode          string
 	siteURL           string
@@ -50,9 +51,10 @@ type AtlassianPlugin struct {
 	profiles     map[string]string
 	oauthProfile string
 
-	workspaceMu       sync.Mutex
-	workspaceTarget   string
-	workspaceSessions map[string]*jiraWorkspaceSession
+	workspaceMu        sync.Mutex
+	workspaceTarget    string
+	workspaceTargetTab string
+	workspaceSessions  map[string]*jiraWorkspaceSession
 }
 
 const defaultJiraJQL = "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"
@@ -75,6 +77,12 @@ func (p *AtlassianPlugin) eventsEnabled() bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.server != nil && p.hasEvents
+}
+
+func (p *AtlassianPlugin) actionEnabled() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.hasAction
 }
 
 func (p *AtlassianPlugin) notifyHost(level, message string) {
@@ -220,12 +228,13 @@ func (p *AtlassianPlugin) getClient() (*CloudClient, string, string) {
 }
 
 func (p *AtlassianPlugin) Initialize(_ context.Context, params godeplugin.InitParams) (godeplugin.InitResult, error) {
-	negotiated := godeplugin.NegotiateCapabilities(params.HostCapabilities, []string{godeplugin.CapabilityEvents})
+	negotiated := godeplugin.NegotiateCapabilities(params.HostCapabilities, []string{godeplugin.CapabilityEvents, godeplugin.CapabilityAction})
 	p.mu.Lock()
 	if params.Locale != "" {
 		p.locale = params.Locale
 	}
 	p.hasEvents = slices.Contains(negotiated, godeplugin.CapabilityEvents)
+	p.hasAction = slices.Contains(negotiated, godeplugin.CapabilityAction)
 	p.mu.Unlock()
 	p.applyConfig(params.Config, params.Secrets)
 	cl, _, _ := p.getClient()
@@ -249,7 +258,7 @@ func (p *AtlassianPlugin) Initialize(_ context.Context, params godeplugin.InitPa
 	}
 	return godeplugin.InitResult{
 		Name:            "Atlassian Cloud (Confluence & Jira)",
-		Version:         "0.3.5",
+		Version:         "0.4.0",
 		ProtocolVersion: godeplugin.ProtocolVersion,
 		Capabilities:    negotiated,
 		StatusText:      status,

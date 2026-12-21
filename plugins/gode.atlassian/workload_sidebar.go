@@ -52,7 +52,11 @@ func (w *workload) sidebarItems(siteURL, query, parent string) []godeplugin.View
 		items = append(items, godeplugin.ViewItem{
 			ID: "workload:" + key, Icon: "status", Title: title, Subtitle: key + subtitle,
 			DocumentURI: uri, Badge: badge, BadgeTone: tone,
-			ContextActions: []godeplugin.ContextAction{{ID: "open_browser", Label: "在浏览器中打开", Payload: siteURL + "/browse/" + key}},
+			ClickAction: &godeplugin.ActionButton{ID: "open_workspace", Label: "在工作台登记工时", Payload: key + "|worklog"},
+			ContextActions: []godeplugin.ContextAction{
+				{ID: "open_legacy_issue", Label: "在新标签页打开旧版详情", Payload: key},
+				{ID: "open_browser", Label: "在浏览器中打开", Payload: siteURL + "/browse/" + key},
+			},
 		})
 	}
 	if parent == pendingID || query != "" {

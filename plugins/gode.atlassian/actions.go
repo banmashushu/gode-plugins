@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -67,10 +68,15 @@ func (p *AtlassianPlugin) ExecuteAction(ctx context.Context, params godeplugin.A
 	case "oauth_switch_site_submit":
 		return p.submitSwitchSite(ctx, params)
 	case "open_browser":
-		if strings.TrimSpace(params.Payload) != "" {
-			return godeplugin.ActionExecuteResult{OpenURL: params.Payload}, nil
+		rawURL := strings.TrimSpace(params.Payload)
+		if rawURL == "" {
+			return godeplugin.ActionExecuteResult{}, nil
 		}
-		return godeplugin.ActionExecuteResult{}, nil
+		u, err := url.Parse(rawURL)
+		if err != nil || !u.IsAbs() || u.Host == "" || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") {
+			return godeplugin.ActionExecuteResult{Toast: "已拦截不安全的外部链接", ToastTone: "warn"}, nil
+		}
+		return godeplugin.ActionExecuteResult{OpenURL: rawURL}, nil
 	case "copy_branch":
 		parts := strings.SplitN(params.Payload, "|", 2)
 		key, title := parts[0], ""
@@ -86,10 +92,39 @@ func (p *AtlassianPlugin) ExecuteAction(ctx context.Context, params godeplugin.A
 	case "refresh":
 		return godeplugin.ActionExecuteResult{RefreshDocument: true}, nil
 	case "atlassian.jiraWorkspace", "open_workspace":
-		key := resolveIssueKey(params)
-		p.setWorkspaceTarget(ctx, key)
+		rawPayload := strings.TrimSpace(params.Payload)
+		targetKey := ""
+		targetTab := ""
+		if rawPayload != "" {
+			if k, tab, hasPipe := strings.Cut(rawPayload, "|"); hasPipe {
+				targetKey = strings.ToUpper(strings.TrimSpace(k))
+				targetTab = strings.TrimSpace(tab)
+			} else {
+				targetKey = strings.ToUpper(rawPayload)
+			}
+		}
+		if targetKey == "" {
+			targetKey = resolveIssueKey(params)
+		}
+		p.setWorkspaceTargetTab(ctx, targetKey, targetTab)
 		return godeplugin.ActionExecuteResult{
 			OpenSurface: &godeplugin.SurfaceTarget{ProviderID: jiraWorkspacePanelID},
+		}, nil
+	case "open_legacy_issue":
+		key := strings.ToUpper(strings.TrimSpace(resolveIssueKey(params)))
+		if !jiraKeyExactRe.MatchString(key) {
+			return godeplugin.ActionExecuteResult{Toast: "未找到有效的 Jira 工单号", ToastTone: "warn"}, nil
+		}
+		return godeplugin.ActionExecuteResult{
+			OpenDocumentURI: "gode-plugin://" + pluginID + "/jira/" + key,
+		}, nil
+	case "open_confluence_doc":
+		pageID := strings.TrimSpace(params.Payload)
+		if !validWikiID(pageID) {
+			return godeplugin.ActionExecuteResult{Toast: "未找到有效的 Confluence 文档 ID", ToastTone: "warn"}, nil
+		}
+		return godeplugin.ActionExecuteResult{
+			OpenDocumentURI: "gode-plugin://" + pluginID + "/confluence/" + pageID,
 		}, nil
 	case "atlassian.openIssue":
 		return godeplugin.ActionExecuteResult{
@@ -155,6 +190,8 @@ func (p *AtlassianPlugin) ExecuteAction(ctx context.Context, params godeplugin.A
 		res, err := p.executeTimeAction(ctx, cl, params)
 		if err == nil && res.RefreshDocument {
 			cl.documents.clear()
+			key, _, _ := strings.Cut(params.Payload, "|")
+			cl.jiraCache.invalidateIssue(key)
 		}
 		return res, err
 	}
@@ -163,6 +200,11 @@ func (p *AtlassianPlugin) ExecuteAction(ctx context.Context, params godeplugin.A
 		case "run_task", "send_to_ai":
 			key := resolveIssueKey(params)
 			doc, _ := cl.documents.get(pluginRoot + "jira/" + key)
+			if doc.Title == "" {
+				if sum, ok := cl.jiraCache.getSummary(key, time.Now()); ok && sum.Summary != "" {
+					doc.Title = sum.Key + " " + sum.Summary
+				}
+			}
 			spec := workflowSpec(key, doc)
 			if params.ActionID == "run_task" {
 				return godeplugin.ActionExecuteResult{ContextPending: true, OpenWorkflowDialog: spec}, nil
@@ -202,7 +244,12 @@ func (p *AtlassianPlugin) ExecuteAction(ctx context.Context, params godeplugin.A
 		key := resolveIssueKey(params)
 		return p.buildTransitionForm(ctx, cl, key)
 	case "transition_submit", "transition_fields_submit":
-		return p.submitTransition(ctx, cl, params)
+		res, err := p.submitTransition(ctx, cl, params)
+		if err == nil && res.RefreshDocument {
+			key, _, _ := strings.Cut(params.Payload, "|")
+			cl.jiraCache.invalidateIssue(key)
+		}
+		return res, err
 	case "add_comment", "post_workflow_summary":
 		key := resolveIssueKey(params)
 		defaultBody := strings.TrimSpace(params.FormValues["defaultComment"])
@@ -228,6 +275,7 @@ func (p *AtlassianPlugin) ExecuteAction(ctx context.Context, params godeplugin.A
 		if err := cl.AddJiraComment(ctx, key, body); err != nil {
 			return godeplugin.ActionExecuteResult{Toast: "发表评论失败：" + err.Error(), ToastTone: "error"}, nil
 		}
+		cl.jiraCache.invalidateIssue(key)
 		return godeplugin.ActionExecuteResult{
 			Toast:                      fmt.Sprintf("已为 %s 发表评论", key),
 			RefreshTabs:                []string{"jira"},

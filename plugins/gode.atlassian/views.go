@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/banmashushu/gode-plugins/pkg/godeplugin"
 )
@@ -101,6 +102,7 @@ func (p *AtlassianPlugin) queryJiraView(ctx context.Context, cl *CloudClient, de
 		}, nil
 	}
 
+	cl.jiraCache.putRawList(filt, q, issues, false, time.Now())
 	items := make([]godeplugin.ViewItem, 0, len(issues))
 	for _, iss := range issues {
 		items = append(items, jiraItem(cl, iss))

@@ -61,6 +61,7 @@ type CloudClient struct {
 	HTTP      *http.Client
 	documents contextDocuments
 	sidebar   sidebarState
+	jiraCache jiraCache
 }
 
 func normalizeSiteURL(siteURL string) string {

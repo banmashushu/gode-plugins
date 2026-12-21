@@ -30,6 +30,8 @@ type wsViewModel struct {
 	OpenTabs      []wsTabItem                 `json:"openTabs"`
 	ActiveKey     string                      `json:"activeKey,omitempty"`
 	ActiveIssue   *wsIssueDetail              `json:"activeIssue,omitempty"`
+	SidebarOpen   bool                        `json:"sidebarOpen,omitempty"`
+	CacheStatus   string                      `json:"cacheStatus,omitempty"`
 	Loading       bool                        `json:"loading,omitempty"`
 	LoadingLabel  string                      `json:"loadingLabel,omitempty"`
 	Mutating      bool                        `json:"mutating,omitempty"`
@@ -92,6 +94,12 @@ type wsComment struct {
 	Body      string `json:"body"`
 }
 
+type wsLinkedDoc struct {
+	PageID string `json:"pageId"`
+	Title  string `json:"title"`
+	URL    string `json:"url,omitempty"`
+}
+
 type wsIssueDetail struct {
 	wsIssueSummary
 	Reporter        string               `json:"reporter,omitempty"`
@@ -113,6 +121,8 @@ type wsIssueDetail struct {
 	Siblings        []wsIssueSummary     `json:"siblings,omitempty"`
 	Transitions     []wsTransitionOption `json:"transitions,omitempty"`
 	Comments        []wsComment          `json:"comments,omitempty"`
+	LinkedDocs      []wsLinkedDoc        `json:"linkedDocs,omitempty"`
+	Partial         bool                 `json:"partial,omitempty"`
 }
 
 type wsMessage struct {
@@ -153,6 +163,8 @@ type jiraWorkspaceSession struct {
 	filterID          string
 	query             string
 	searchDraft       string
+	sidebarOpen       bool
+	cacheStatus       string // "", "hit", "syncing", "partial"
 	detailTab         string // "overview" | "comments" | "worklog"
 	childFilter       string // "all" | "open" | "mine"
 	commentsNewest    bool
@@ -176,9 +188,18 @@ type jiraWorkspaceSession struct {
 }
 
 func (p *AtlassianPlugin) setWorkspaceTarget(ctx context.Context, key string) {
+	p.setWorkspaceTargetTab(ctx, key, "")
+}
+
+func (p *AtlassianPlugin) setWorkspaceTargetTab(ctx context.Context, key, detailTab string) {
 	key = strings.ToUpper(strings.TrimSpace(key))
 	if key != "" && !jiraKeyExactRe.MatchString(key) {
 		key = ""
+	}
+	switch detailTab {
+	case "overview", "comments", "worklog":
+	default:
+		detailTab = ""
 	}
 	p.workspaceMu.Lock()
 	if key != "" {
@@ -188,6 +209,11 @@ func (p *AtlassianPlugin) setWorkspaceTarget(ctx context.Context, key string) {
 	for _, s := range p.workspaceSessions {
 		sessions = append(sessions, s)
 	}
+	if len(sessions) == 0 {
+		p.workspaceTargetTab = detailTab
+	} else {
+		p.workspaceTargetTab = ""
+	}
 	p.workspaceMu.Unlock()
 
 	if key == "" || len(sessions) == 0 {
@@ -195,10 +221,13 @@ func (p *AtlassianPlugin) setWorkspaceTarget(ctx context.Context, key string) {
 	}
 	for _, s := range sessions {
 		sess := s
-		selSeq := sess.nextSelectSeq()
-		sess.runAsyncOrSync(ctx, "正在加载 "+key+"…", true, false, func(runCtx context.Context, _ uint64) {
-			_ = sess.selectIssueForSeq(runCtx, key, selSeq)
-		})
+		if detailTab != "" {
+			sess.mu.Lock()
+			sess.detailTab = detailTab
+			sess.markViewsDirtyLocked()
+			sess.mu.Unlock()
+		}
+		sess.selectIssueWithSWR(ctx, key, false, true)
 	}
 }
 
@@ -209,6 +238,17 @@ func (p *AtlassianPlugin) Open(ctx context.Context, req godeplugin.OpenRequest, 
 	}
 	if req.Mode != "panel" || req.ProviderID != jiraWorkspacePanelID || req.Source != nil || source != nil {
 		return nil, godeplugin.State{}, &godeplugin.RPCError{Code: godeplugin.CodeUnsupported, Message: "不支持的面板入口"}
+	}
+
+	p.workspaceMu.Lock()
+	target := p.workspaceTarget
+	targetTab := p.workspaceTargetTab
+	p.workspaceTargetTab = ""
+	p.workspaceMu.Unlock()
+
+	initialTab := "overview"
+	if targetTab == "overview" || targetTab == "comments" || targetTab == "worklog" {
+		initialTab = targetTab
 	}
 
 	sessCtx, sessCancel := context.WithCancel(context.Background())
@@ -223,7 +263,8 @@ func (p *AtlassianPlugin) Open(ctx context.Context, req godeplugin.OpenRequest, 
 		viewVersions:     map[string]uint64{},
 		viewDirty:        map[string]bool{},
 		filterID:         "my_open",
-		detailTab:        "overview",
+		sidebarOpen:      false,
+		detailTab:        initialTab,
 		childFilter:      "all",
 		commentsNewest:   true,
 		newChildAssignMe: true,
@@ -232,18 +273,69 @@ func (p *AtlassianPlugin) Open(ctx context.Context, req godeplugin.OpenRequest, 
 		tabMeta:          map[string]wsTabItem{},
 	}
 
+	// Seed from site-scoped SWR cache BEFORE publishing s to p.workspaceSessions
+	// so no concurrent setWorkspaceTargetTab can race or get clobbered.
+	needFetch := true
+	if cl, _, _ := p.getClient(); cl != nil && cl.Configured() {
+		now := time.Now()
+		me, meOK := cl.jiraCache.getMe()
+		if meOK {
+			s.me = me
+		}
+		listItems, listFresh := cl.jiraCache.getList(s.filterID, s.query, now)
+		if listFresh != cacheMiss {
+			s.applySidebarItems(listItems, 0)
+		}
+		effKey := target
+		if effKey == "" && len(listItems) > 0 {
+			effKey = listItems[0].Key
+		}
+		if effKey != "" {
+			if det, detFresh := cl.jiraCache.getDetail(effKey, now); detFresh != cacheMiss {
+				st := "hit"
+				if detFresh == cacheStale {
+					st = "syncing"
+				}
+				s.applyIssueDetail(det, 0, st)
+				if meOK && listFresh == cacheFresh && detFresh == cacheFresh {
+					needFetch = false
+				}
+			} else if sum, ok := cl.jiraCache.getSummary(effKey, now); ok {
+				s.applyIssueDetail(partialDetailFromSummary(sum, cl.SiteURL), 0, "partial")
+			}
+		}
+	}
+
+	var initSBSeq, initSelSeq uint64
+	if needFetch {
+		initSBSeq = s.nextSidebarSeq()
+		initSelSeq = s.nextSelectSeq()
+	}
+
 	p.workspaceMu.Lock()
 	if p.workspaceSessions == nil {
 		p.workspaceSessions = map[string]*jiraWorkspaceSession{}
 	}
 	p.workspaceSessions[s.id] = s
-	target := p.workspaceTarget
 	p.workspaceMu.Unlock()
 
-	s.runAsyncOrSync(ctx, "正在加载 Jira 工单…", true, false, func(runCtx context.Context, _ uint64) {
-		s.loadInitialParallel(runCtx, target)
-	})
+	if needFetch {
+		s.runAsyncOrSync(ctx, "正在加载 Jira 工单…", true, false, func(runCtx context.Context, _ uint64) {
+			s.loadInitialParallelForSeq(runCtx, target, initSBSeq, initSelSeq)
+		})
+	}
 	return s, godeplugin.State{StateID: "panel"}, nil
+}
+
+// EffectResult implements godeplugin.EffectReceiver so native buttons can invoke
+// host-checked plugin actions (AI, workflow, workload, Confluence, browser).
+func (s *jiraWorkspaceSession) EffectResult(_ context.Context, res godeplugin.EffectResult) error {
+	if res.Status == "denied" {
+		s.setError("该操作已被宿主拒绝或当前权限不足")
+	} else if res.Status == "failed" {
+		s.setError("执行工作台操作失败，请重试")
+	}
+	return nil
 }
 
 func (s *jiraWorkspaceSession) Close(context.Context) error {
@@ -273,10 +365,29 @@ func (s *jiraWorkspaceSession) markViewsDirtyLocked() {
 }
 
 func (s *jiraWorkspaceSession) reloadSidebar(ctx context.Context) error {
-	return s.reloadSidebarForSeq(ctx, 0)
+	return s.reloadSidebarForSeq(ctx, 0, false)
 }
 
-func (s *jiraWorkspaceSession) reloadSidebarForSeq(ctx context.Context, expectedSeq uint64) error {
+func (s *jiraWorkspaceSession) applySidebarItems(items []wsIssueSummary, expectedSeq uint64) {
+	s.mu.Lock()
+	if s.closed || (expectedSeq != 0 && s.sidebarSeq != expectedSeq) {
+		s.mu.Unlock()
+		return
+	}
+	s.sidebar = slices.Clone(items)
+	for _, it := range items {
+		s.tabMeta[it.Key] = wsTabItem{Key: it.Key, TypeKind: it.TypeKind, Summary: it.Summary}
+	}
+	// Preserve known child counts (especially for Epics whose JQL subtasks field is empty).
+	for parentKey, kids := range s.childrenByKey {
+		s.updateSidebarSubtaskCountsLocked(parentKey, kids)
+	}
+	s.errMsg = ""
+	s.markViewsDirtyLocked()
+	s.mu.Unlock()
+}
+
+func (s *jiraWorkspaceSession) reloadSidebarForSeq(ctx context.Context, expectedSeq uint64, force bool) error {
 	cl, defaultJQL, _ := s.plugin.getClient()
 	if cl == nil || !cl.Configured() {
 		return fmt.Errorf("请先登录 Atlassian Cloud")
@@ -291,6 +402,15 @@ func (s *jiraWorkspaceSession) reloadSidebarForSeq(ctx context.Context, expected
 	s.mu.Unlock()
 
 	now := time.Now()
+	if !force {
+		if cached, freshness := cl.jiraCache.getList(filterID, query, now); freshness == cacheFresh {
+			s.applySidebarItems(cached, expectedSeq)
+			return nil
+		} else if freshness == cacheStale {
+			s.applySidebarItems(cached, expectedSeq)
+		}
+	}
+
 	req := godeplugin.ViewQueryParams{
 		Tab:      "jira",
 		FilterID: filterID,
@@ -339,22 +459,8 @@ func (s *jiraWorkspaceSession) reloadSidebarForSeq(ctx context.Context, expected
 		items[i] = r.item
 	}
 
-	s.mu.Lock()
-	if s.closed || (expectedSeq != 0 && s.sidebarSeq != expectedSeq) {
-		s.mu.Unlock()
-		return nil
-	}
-	s.sidebar = items
-	for _, it := range items {
-		s.tabMeta[it.Key] = wsTabItem{Key: it.Key, TypeKind: it.TypeKind, Summary: it.Summary}
-	}
-	// Preserve known child counts (especially for Epics whose JQL subtasks field is empty).
-	for parentKey, kids := range s.childrenByKey {
-		s.updateSidebarSubtaskCountsLocked(parentKey, kids)
-	}
-	s.errMsg = ""
-	s.markViewsDirtyLocked()
-	s.mu.Unlock()
+	cl.jiraCache.putListSummaries(filterID, query, items, time.Now())
+	s.applySidebarItems(items, expectedSeq)
 	return nil
 }
 
@@ -452,7 +558,8 @@ func (s *jiraWorkspaceSession) selectIssueForSeq(ctx context.Context, rawKey str
 		return err
 	}
 
-	// Fetch children (if parent/Epic), siblings (if subtask), and transitions in parallel.
+	// Fetch children (if parent/Epic), siblings (if subtask), transitions, and
+	// remote Confluence links in parallel.
 	type kidsRes struct {
 		issues []JiraIssue
 		err    error
@@ -461,6 +568,18 @@ func (s *jiraWorkspaceSession) selectIssueForSeq(ctx context.Context, rawKey str
 		list []JiraTransition
 		err  error
 	}
+	type remoteRes struct {
+		links []JiraRemoteLink
+		err   error
+	}
+
+	remoteCh := make(chan remoteRes, 1)
+	rCtx, rCancel := context.WithTimeout(ctx, 4*time.Second)
+	defer rCancel()
+	go func() {
+		links, e := cl.GetJiraRemoteLinks(rCtx, issue.Key)
+		remoteCh <- remoteRes{links: links, err: e}
+	}()
 
 	var childCh chan kidsRes
 	if len(issue.Fields.Subtasks) > 0 || isEpicIssueType(issue.Fields.IssueType) {
@@ -621,15 +740,60 @@ func (s *jiraWorkspaceSession) selectIssueForSeq(ctx context.Context, rawKey str
 		}
 	}
 
+	// Collect linked Confluence docs from Jira remote links + inline description/comment URLs.
+	seenDocs := make(map[string]bool)
+	addDoc := func(pid, title, linkURL string) {
+		pid = strings.TrimSpace(pid)
+		if !validWikiID(pid) || seenDocs[pid] || !godeplugin.ValidSurfaceID("open_doc:"+pid) {
+			return
+		}
+		seenDocs[pid] = true
+		detail.LinkedDocs = append(detail.LinkedDocs, wsLinkedDoc{
+			PageID: pid,
+			Title:  cmp.Or(strings.TrimSpace(title), "Confluence 文档 #"+pid),
+			URL:    cmp.Or(strings.TrimSpace(linkURL), cl.SiteURL+"/wiki/pages/viewpage.action?pageId="+pid),
+		})
+	}
+	if rl := <-remoteCh; rl.err == nil {
+		for _, item := range rl.links {
+			for _, pid := range ExtractConfluencePageIDs(item.Object.URL) {
+				addDoc(pid, item.Object.Title, item.Object.URL)
+			}
+		}
+	}
+	for _, pid := range ExtractConfluencePageIDs(descMD) {
+		addDoc(pid, "", "")
+	}
+	for _, cm := range detail.Comments {
+		for _, pid := range ExtractConfluencePageIDs(cm.Body) {
+			addDoc(pid, "", "")
+		}
+	}
+
+	cl.jiraCache.putDetail(detail, time.Now())
+	s.plugin.recordWorkspaceIssueLinks(cl, detail)
+	s.applyIssueDetail(detail, expectedSeq, "hit")
+	return nil
+}
+
+func (s *jiraWorkspaceSession) applyIssueDetail(detail *wsIssueDetail, expectedSeq uint64, cacheStatus string) {
+	if detail == nil {
+		return
+	}
 	s.mu.Lock()
 	if s.closed || (expectedSeq != 0 && s.selectSeq != expectedSeq) {
 		s.mu.Unlock()
-		return nil
+		return
 	}
-	switched := !strings.EqualFold(s.activeKey, issue.Key)
-	s.activeKey = issue.Key
+	switched := !strings.EqualFold(s.activeKey, detail.Key)
+	s.activeKey = detail.Key
 	s.activeIssue = detail
+	s.cacheStatus = cacheStatus
 	s.errMsg = ""
+	if cacheStatus == "hit" && !s.mutating {
+		s.loading = false
+		s.loadingLabel = ""
+	}
 	if switched {
 		// Isolate per-issue input drafts so stale edits cannot leak onto another issue.
 		s.newChildSummary = ""
@@ -639,24 +803,24 @@ func (s *jiraWorkspaceSession) selectIssueForSeq(ctx context.Context, rawKey str
 		s.pendingTransition = nil
 		s.childFilter = "all"
 	}
-	s.tabMeta[issue.Key] = wsTabItem{Key: issue.Key, TypeKind: detail.TypeKind, Summary: detail.Summary}
-	if !slices.Contains(s.openTabs, issue.Key) {
-		s.openTabs = append(s.openTabs, issue.Key)
+	s.tabMeta[detail.Key] = wsTabItem{Key: detail.Key, TypeKind: detail.TypeKind, Summary: detail.Summary}
+	if !slices.Contains(s.openTabs, detail.Key) {
+		s.openTabs = append(s.openTabs, detail.Key)
 		if len(s.openTabs) > 12 {
 			s.openTabs = s.openTabs[len(s.openTabs)-12:]
 		}
 	}
 	if len(detail.Children) > 0 {
-		s.childrenByKey[issue.Key] = slices.Clone(detail.Children)
+		s.childrenByKey[detail.Key] = slices.Clone(detail.Children)
 		for _, ch := range detail.Children {
 			s.tabMeta[ch.Key] = wsTabItem{Key: ch.Key, TypeKind: ch.TypeKind, Summary: ch.Summary}
 		}
-		s.updateSidebarSubtaskCountsLocked(issue.Key, detail.Children)
+		s.updateSidebarSubtaskCountsLocked(detail.Key, detail.Children)
 	}
-	if parentKey != "" && len(siblingList) > 0 {
-		s.childrenByKey[parentKey] = slices.Clone(siblingList)
-		s.updateSidebarSubtaskCountsLocked(parentKey, siblingList)
-		// Auto-expand parent in sidebar if it appears in the root list.
+	if detail.Parent != nil && detail.Parent.Key != "" && len(detail.Siblings) > 0 {
+		parentKey := detail.Parent.Key
+		s.childrenByKey[parentKey] = slices.Clone(detail.Siblings)
+		s.updateSidebarSubtaskCountsLocked(parentKey, detail.Siblings)
 		for _, root := range s.sidebar {
 			if strings.EqualFold(root.Key, parentKey) {
 				s.expanded[parentKey] = true
@@ -666,13 +830,13 @@ func (s *jiraWorkspaceSession) selectIssueForSeq(ctx context.Context, rawKey str
 	}
 	s.markViewsDirtyLocked()
 	s.mu.Unlock()
-	return nil
 }
 
 func (s *jiraWorkspaceSession) setError(msg string) {
 	s.mu.Lock()
 	s.errMsg = msg
 	s.notice = ""
+	s.cacheStatus = ""
 	s.markViewsDirtyLocked()
 	s.mu.Unlock()
 }
@@ -729,6 +893,8 @@ func (s *jiraWorkspaceSession) snapshotViewModel() (wsViewModel, uint64, wsNativ
 		OpenTabs:      tabs,
 		ActiveKey:     s.activeKey,
 		ActiveIssue:   s.activeIssue,
+		SidebarOpen:   s.sidebarOpen,
+		CacheStatus:   s.cacheStatus,
 		Loading:       s.loading,
 		LoadingLabel:  s.loadingLabel,
 		Mutating:      s.mutating,
@@ -945,7 +1111,6 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 			Children: []godeplugin.Node{
 				{ID: "filter", Type: "select", Props: godeplugin.NodeProps{Label: "视图", Value: vm.FilterID, Options: filterOpts, Grow: 1}, Events: []string{"change"}},
 				sidebarCountBadge(vm.Query, len(vm.Sidebar)),
-				{ID: "refresh", Type: "button", Props: godeplugin.NodeProps{Text: "刷新"}, Events: []string{"activate"}},
 			},
 		},
 		{
@@ -974,15 +1139,22 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 		Children: leftChildren,
 	}
 
-	// Right pane: open tabs + banners + header card + detail tabs (overview / comments / worklog)
-	rightChildren := make([]godeplugin.Node, 0, 16)
+	// Right pane: unified top bar + banners + header card + detail tabs (overview / comments / worklog)
+	rightChildren := make([]godeplugin.Node, 0, 18)
+	toggleLabel := "☰ 列表"
+	if vm.SidebarOpen {
+		toggleLabel = "✕ 收起列表"
+	}
+	topBarChildren := []godeplugin.Node{
+		{ID: "toggle_sidebar", Type: "button", Props: godeplugin.NodeProps{Text: toggleLabel}, Events: []string{"activate"}},
+	}
 	if len(vm.OpenTabs) > 1 {
 		tabItems := make([]godeplugin.Option, 0, len(vm.OpenTabs))
 		selectedTab := ""
 		for _, tb := range vm.OpenTabs {
 			title := tb.Key
 			if tb.Summary != "" {
-				title = truncateRunes(tb.Key+" · "+tb.Summary, 26)
+				title = truncateRunes(tb.Key+" · "+tb.Summary, 24)
 			}
 			tabItems = append(tabItems, godeplugin.Option{ID: tb.Key, Title: title})
 			if strings.EqualFold(tb.Key, vm.ActiveKey) {
@@ -992,16 +1164,28 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 		if selectedTab == "" && len(tabItems) > 0 {
 			selectedTab = tabItems[0].ID
 		}
-		rightChildren = append(rightChildren, godeplugin.Node{
-			ID:    "open_tabs_row",
-			Type:  "row",
-			Props: godeplugin.NodeProps{Gap: 6},
-			Children: []godeplugin.Node{
-				{ID: "open_tabs", Type: "tabs", Props: godeplugin.NodeProps{Selected: selectedTab, Items: tabItems, Grow: 1}, Events: []string{"select"}},
-				{ID: "close_active_tab", Type: "button", Props: godeplugin.NodeProps{Text: "关闭标签"}, Events: []string{"activate"}},
-			},
-		})
+		topBarChildren = append(topBarChildren,
+			godeplugin.Node{ID: "open_tabs", Type: "tabs", Props: godeplugin.NodeProps{Selected: selectedTab, Items: tabItems, Grow: 1}, Events: []string{"select"}},
+			godeplugin.Node{ID: "close_active_tab", Type: "button", Props: godeplugin.NodeProps{Text: "关闭标签"}, Events: []string{"activate"}},
+		)
 	}
+	if swrBadge := cacheStatusBadge(vm.CacheStatus); swrBadge != nil {
+		topBarChildren = append(topBarChildren, *swrBadge)
+	}
+	topBarChildren = append(topBarChildren,
+		godeplugin.Node{ID: "refresh", Type: "button", Props: godeplugin.NodeProps{Text: "↻ 刷新"}, Events: []string{"activate"}},
+	)
+	if vm.ActiveIssue != nil && vm.ActiveIssue.ExternalURL != "" {
+		topBarChildren = append(topBarChildren,
+			godeplugin.Node{ID: "act_open_browser", Type: "button", Props: godeplugin.NodeProps{Text: "↗ 浏览器"}, Events: []string{"activate"}},
+		)
+	}
+	rightChildren = append(rightChildren, godeplugin.Node{
+		ID:       "ws_topbar",
+		Type:     "row",
+		Props:    godeplugin.NodeProps{Gap: 6},
+		Children: topBarChildren,
+	})
 	if loadingNode := buildWorkspaceLoadingNode(vm.Loading, vm.LoadingLabel); loadingNode != nil {
 		rightChildren = append(rightChildren, *loadingNode)
 	}
@@ -1062,6 +1246,11 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 				ID: "badge_deadline", Type: "badge", Props: godeplugin.NodeProps{Text: truncateUTF8Bytes(iss.Deadline, 64), Tone: jiraNativeTone(iss.DeadlineTone)},
 			})
 		}
+		if iss.Remaining != "" {
+			badgeChildren = append(badgeChildren, godeplugin.Node{
+				ID: "badge_remaining", Type: "badge", Props: godeplugin.NodeProps{Text: truncateUTF8Bytes("余 "+iss.Remaining, 64), Tone: "muted"},
+			})
+		}
 		shownLabels := 0
 		for _, lbl := range iss.Labels {
 			trimmed := strings.TrimSpace(lbl)
@@ -1079,11 +1268,22 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 
 		headerCardChildren := []godeplugin.Node{
 			{ID: "badge_row", Type: "row", Props: godeplugin.NodeProps{Gap: 6}, Children: badgeChildren},
+			{
+				ID:    "action_row",
+				Type:  "row",
+				Props: godeplugin.NodeProps{Gap: 6},
+				Children: []godeplugin.Node{
+					{ID: "act_run_task", Type: "button", Props: godeplugin.NodeProps{Text: "▶ 一键执行任务", Tone: "accent"}, Events: []string{"activate"}},
+					{ID: "act_send_to_ai", Type: "button", Props: godeplugin.NodeProps{Text: "发送到 AI"}, Events: []string{"activate"}},
+					{ID: "act_workload", Type: "button", Props: godeplugin.NodeProps{Text: "查看排期"}, Events: []string{"activate"}},
+					{ID: "act_copy_branch", Type: "button", Props: godeplugin.NodeProps{Text: "复制分支名"}, Events: []string{"activate"}},
+				},
+			},
 		}
 		if len(iss.Transitions) > 0 {
 			trBtns := make([]godeplugin.Node, 0, len(iss.Transitions)+1)
 			trBtns = append(trBtns, godeplugin.Node{
-				ID: "tr_label", Type: "text", Props: godeplugin.NodeProps{Text: "流转状态：", Tone: "muted"},
+				ID: "tr_label", Type: "badge", Props: godeplugin.NodeProps{Text: "流转状态", Tone: "muted"},
 			})
 			for i, tr := range iss.Transitions {
 				if i >= 6 {
@@ -1194,7 +1394,7 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 					rightChildren = append(rightChildren, godeplugin.Node{
 						ID:    fmt.Sprintf("cm_card_%d", i),
 						Type:  "card",
-						Props: godeplugin.NodeProps{Card: &godeplugin.CardProps{Title: cmp.Or(cm.Author, "成员"), Subtitle: cm.CreatedAt}},
+						Props: godeplugin.NodeProps{Card: &godeplugin.CardProps{Title: truncateUTF8Bytes(cmp.Or(cm.Author, "成员"), 512), Subtitle: truncateUTF8Bytes(cm.CreatedAt, 512)}},
 						Children: []godeplugin.Node{
 							{ID: fmt.Sprintf("cm_md_%d", i), Type: "markdown", Props: godeplugin.NodeProps{Markdown: &godeplugin.MarkdownProps{Text: truncateRunes(body, 4000)}}},
 						},
@@ -1261,13 +1461,34 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 			if descText == "" {
 				descText = "*暂无工单描述*"
 			}
+			descChildren := []godeplugin.Node{
+				{ID: "issue_desc_md", Type: "markdown", Props: godeplugin.NodeProps{Markdown: &godeplugin.MarkdownProps{Text: truncateRunes(descText, 12000)}}},
+			}
+			if len(iss.LinkedDocs) > 0 {
+				docBtns := make([]godeplugin.Node, 0, len(iss.LinkedDocs)+1)
+				docBtns = append(docBtns, godeplugin.Node{
+					ID: "linked_docs_label", Type: "badge", Props: godeplugin.NodeProps{Text: "关联 Confluence", Tone: "accent"},
+				})
+				for i, doc := range iss.LinkedDocs {
+					if i >= 5 {
+						break
+					}
+					docBtns = append(docBtns, godeplugin.Node{
+						ID:     "open_doc:" + doc.PageID,
+						Type:   "button",
+						Props:  godeplugin.NodeProps{Text: truncateRunes(doc.Title, 44) + " ↗"},
+						Events: []string{"activate"},
+					})
+				}
+				descChildren = append(descChildren, godeplugin.Node{
+					ID: "linked_docs_row", Type: "row", Props: godeplugin.NodeProps{Gap: 6}, Children: docBtns,
+				})
+			}
 			rightChildren = append(rightChildren, godeplugin.Node{
-				ID:    "desc_card",
-				Type:  "card",
-				Props: godeplugin.NodeProps{Card: &godeplugin.CardProps{Title: "描述"}},
-				Children: []godeplugin.Node{
-					{ID: "issue_desc_md", Type: "markdown", Props: godeplugin.NodeProps{Markdown: &godeplugin.MarkdownProps{Text: truncateRunes(descText, 12000)}}},
-				},
+				ID:       "desc_card",
+				Type:     "card",
+				Props:    godeplugin.NodeProps{Card: &godeplugin.CardProps{Title: "描述"}},
+				Children: descChildren,
 			})
 
 			if len(iss.Children) > 0 || !iss.IsSubtask {
@@ -1369,6 +1590,15 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 		}
 	}
 
+	if !vm.SidebarOpen {
+		return &godeplugin.Node{
+			ID:       "workspace",
+			Type:     "column",
+			Props:    godeplugin.NodeProps{Padding: 14, Gap: 10},
+			Children: rightChildren,
+		}
+	}
+
 	rightPane := godeplugin.Node{
 		ID:       "right_pane",
 		Type:     "column",
@@ -1379,7 +1609,7 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 	return &godeplugin.Node{
 		ID:       "workspace",
 		Type:     "split",
-		Props:    godeplugin.NodeProps{Split: &godeplugin.SplitProps{Direction: "horizontal", Ratio: 0.32, MinFirst: 240, MinSecond: 360}},
+		Props:    godeplugin.NodeProps{Split: &godeplugin.SplitProps{Direction: "horizontal", Ratio: 0.30, MinFirst: 240, MinSecond: 360}},
 		Children: []godeplugin.Node{leftPane, rightPane},
 	}
 }
@@ -1486,6 +1716,7 @@ func (s *jiraWorkspaceSession) nativeView(vm wsViewModel) *godeplugin.Node {
 
 func (s *jiraWorkspaceSession) Event(ctx context.Context, req godeplugin.EventRequest) (godeplugin.EventResult, error) {
 	needsRefresh := true
+	var effects []godeplugin.Effect
 	if s.renderer == "webview" {
 		if req.Type != "message" {
 			return godeplugin.EventResult{}, &godeplugin.RPCError{Code: godeplugin.CodeValidation, Message: "不支持的页面事件"}
@@ -1496,7 +1727,13 @@ func (s *jiraWorkspaceSession) Event(ctx context.Context, req godeplugin.EventRe
 		}
 		s.handleWebMessage(ctx, msg)
 	} else {
-		needsRefresh = s.handleNativeEvent(ctx, req)
+		needsRefresh, effects = s.handleNativeEvent(ctx, req)
+	}
+
+	var effList *godeplugin.EffectList
+	if len(effects) > 0 {
+		el := godeplugin.EffectList(effects)
+		effList = &el
 	}
 
 	s.mu.Lock()
@@ -1514,6 +1751,7 @@ func (s *jiraWorkspaceSession) Event(ctx context.Context, req godeplugin.EventRe
 		s.mu.Unlock()
 		return godeplugin.EventResult{
 			State:       godeplugin.State{StateID: "panel"},
+			Effects:     effList,
 			OpID:        req.OpID,
 			Refresh:     "none",
 			ViewVersion: ver,
@@ -1530,16 +1768,31 @@ func (s *jiraWorkspaceSession) Event(ctx context.Context, req godeplugin.EventRe
 	s.mu.Unlock()
 	return godeplugin.EventResult{
 		State:       godeplugin.State{StateID: "panel"},
+		Effects:     effList,
 		OpID:        req.OpID,
 		Refresh:     "view",
 		ViewVersion: ver,
 	}, nil
 }
 
+func (s *jiraWorkspaceSession) dispatchHostAction(id, actionID, payload, docURI string) (bool, []godeplugin.Effect) {
+	if !s.plugin.actionEnabled() {
+		s.setNotice("请升级 Gode 至最新版以在工作台直接执行此操作（当前可在左侧栏右键菜单触发）", "accent")
+		return true, nil
+	}
+	return false, []godeplugin.Effect{{
+		ID:          id,
+		Type:        "plugin.action",
+		ActionID:    actionID,
+		Payload:     payload,
+		DocumentURI: docURI,
+	}}
+}
+
 // handleNativeEvent handles a native surface event and returns true when the
 // host should rebuild the view tree, or false for pure local draft edits so
 // typing never triggers redundant view round-trips or interrupts IME input.
-func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godeplugin.EventRequest) bool {
+func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godeplugin.EventRequest) (bool, []godeplugin.Effect) {
 	var strVal struct {
 		Value string `json:"value"`
 	}
@@ -1551,30 +1804,97 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 	}
 
 	switch {
+	case req.NodeID == "toggle_sidebar" && req.Type == "activate":
+		s.mu.Lock()
+		s.sidebarOpen = !s.sidebarOpen
+		needSidebar := s.sidebarOpen && len(s.sidebar) == 0
+		s.markViewsDirtyLocked()
+		s.mu.Unlock()
+		if needSidebar {
+			sbSeq := s.nextSidebarSeq()
+			s.runAsyncOrSync(ctx, "正在加载工单列表…", false, false, func(runCtx context.Context, _ uint64) {
+				_ = s.reloadSidebarForSeq(runCtx, sbSeq, false)
+			})
+		}
+		return true, nil
+
+	case req.NodeID == "act_run_task" && req.Type == "activate":
+		s.mu.Lock()
+		key := s.activeKey
+		s.mu.Unlock()
+		if key == "" {
+			return false, nil
+		}
+		return s.dispatchHostAction("act_run_task", "run_task", key, pluginRoot+"jira/"+key)
+
+	case req.NodeID == "act_send_to_ai" && req.Type == "activate":
+		s.mu.Lock()
+		key := s.activeKey
+		s.mu.Unlock()
+		if key == "" {
+			return false, nil
+		}
+		return s.dispatchHostAction("act_send_to_ai", "send_to_ai", key, pluginRoot+"jira/"+key)
+
+	case req.NodeID == "act_workload" && req.Type == "activate":
+		return s.dispatchHostAction("act_workload", "atlassian.workload", "", "")
+
+	case req.NodeID == "act_copy_branch" && req.Type == "activate":
+		s.mu.Lock()
+		key := s.activeKey
+		summary := ""
+		if s.activeIssue != nil {
+			summary = s.activeIssue.Summary
+		}
+		s.mu.Unlock()
+		if key == "" {
+			return false, nil
+		}
+		return s.dispatchHostAction("act_copy_branch", "copy_branch", key+"|"+summary, pluginRoot+"jira/"+key)
+
+	case req.NodeID == "act_open_browser" && req.Type == "activate":
+		s.mu.Lock()
+		extURL := ""
+		if s.activeIssue != nil {
+			extURL = s.activeIssue.ExternalURL
+		}
+		s.mu.Unlock()
+		if extURL == "" {
+			return false, nil
+		}
+		return s.dispatchHostAction("act_open_browser", "open_browser", extURL, "")
+
+	case strings.HasPrefix(req.NodeID, "open_doc:") && req.Type == "activate":
+		pageID := strings.TrimSpace(strings.TrimPrefix(req.NodeID, "open_doc:"))
+		if !validWikiID(pageID) {
+			return false, nil
+		}
+		return s.dispatchHostAction("open_doc", "open_confluence_doc", pageID, pluginRoot+"confluence/"+pageID)
+
 	case req.NodeID == "refresh" && req.Type == "activate":
 		s.handleWebMessage(ctx, wsMessage{Op: "refresh"})
-		return true
+		return true, nil
 
 	case req.NodeID == "dismiss_err" && req.Type == "activate":
 		s.mu.Lock()
 		s.errMsg = ""
 		s.markViewsDirtyLocked()
 		s.mu.Unlock()
-		return true
+		return true, nil
 
 	case req.NodeID == "dismiss_notice" && req.Type == "activate":
 		s.mu.Lock()
 		s.notice = ""
 		s.markViewsDirtyLocked()
 		s.mu.Unlock()
-		return true
+		return true, nil
 
 	case req.NodeID == "filter" && req.Type == "change":
 		if json.Unmarshal(req.Payload, &strVal) == nil {
 			s.handleWebMessage(ctx, wsMessage{Op: "set_filter", FilterID: strVal.Value})
-			return true
+			return true, nil
 		}
-		return false
+		return false, nil
 
 	case req.NodeID == "search_input" && req.Type == "change":
 		if json.Unmarshal(req.Payload, &strVal) == nil {
@@ -1582,21 +1902,21 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 			s.searchDraft = strVal.Value
 			s.mu.Unlock()
 		}
-		return false
+		return false, nil
 
 	case req.NodeID == "search_submit" && req.Type == "activate":
 		s.mu.Lock()
 		q := s.searchDraft
 		s.mu.Unlock()
 		s.handleWebMessage(ctx, wsMessage{Op: "search", Query: q})
-		return true
+		return true, nil
 
 	case req.NodeID == "search_clear" && req.Type == "activate":
 		s.mu.Lock()
 		s.searchDraft = ""
 		s.mu.Unlock()
 		s.handleWebMessage(ctx, wsMessage{Op: "search", Query: ""})
-		return true
+		return true, nil
 
 	case req.NodeID == "issue_tree" && (req.Type == "tree.select" || req.Type == "tree.activate" || req.Type == "tree.toggle"):
 		if json.Unmarshal(req.Payload, &idVal) == nil {
@@ -1605,16 +1925,16 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 			if jiraKeyExactRe.MatchString(key) {
 				if req.Type == "tree.toggle" {
 					s.handleWebMessage(ctx, wsMessage{Op: "toggle_expand", Key: key})
-					return true
+					return true, nil
 				}
 				if s.isAlreadyActive(key) {
-					return false
+					return false, nil
 				}
 				s.handleWebMessage(ctx, wsMessage{Op: "select_issue", Key: key})
-				return true
+				return true, nil
 			}
 		}
-		return false
+		return false, nil
 
 	case (req.NodeID == "children_list" || req.NodeID == "siblings_list") && (req.Type == "list.select" || req.Type == "list.activate"):
 		if json.Unmarshal(req.Payload, &idVal) == nil {
@@ -1622,13 +1942,13 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 			key := strings.ToUpper(parts[len(parts)-1])
 			if jiraKeyExactRe.MatchString(key) {
 				if s.isAlreadyActive(key) {
-					return false
+					return false, nil
 				}
 				s.handleWebMessage(ctx, wsMessage{Op: "select_issue", Key: key})
-				return true
+				return true, nil
 			}
 		}
-		return false
+		return false, nil
 
 	case req.NodeID == "children_filter" && req.Type == "select":
 		if json.Unmarshal(req.Payload, &idVal) == nil {
@@ -1639,10 +1959,10 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 				s.notice = ""
 				s.markViewsDirtyLocked()
 				s.mu.Unlock()
-				return true
+				return true, nil
 			}
 		}
-		return false
+		return false, nil
 
 	case req.NodeID == "comments_order_toggle" && req.Type == "activate":
 		s.mu.Lock()
@@ -1650,20 +1970,20 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 		s.notice = ""
 		s.markViewsDirtyLocked()
 		s.mu.Unlock()
-		return true
+		return true, nil
 
 	case req.NodeID == "open_tabs" && req.Type == "select":
 		if json.Unmarshal(req.Payload, &idVal) == nil {
 			key := strings.ToUpper(strings.TrimSpace(idVal.ID))
 			if jiraKeyExactRe.MatchString(key) {
 				if s.isAlreadyActive(key) {
-					return false
+					return false, nil
 				}
 				s.handleWebMessage(ctx, wsMessage{Op: "select_issue", Key: key})
-				return true
+				return true, nil
 			}
 		}
-		return false
+		return false, nil
 
 	case req.NodeID == "close_active_tab" && req.Type == "activate":
 		s.mu.Lock()
@@ -1671,9 +1991,9 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 		s.mu.Unlock()
 		if key != "" {
 			s.handleWebMessage(ctx, wsMessage{Op: "close_tab", Key: key})
-			return true
+			return true, nil
 		}
-		return false
+		return false, nil
 
 	case req.NodeID == "detail_tab" && req.Type == "select":
 		if json.Unmarshal(req.Payload, &idVal) == nil {
@@ -1684,10 +2004,10 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 				s.notice = ""
 				s.markViewsDirtyLocked()
 				s.mu.Unlock()
-				return true
+				return true, nil
 			}
 		}
-		return false
+		return false, nil
 
 	case req.NodeID == "new_child_summary" && req.Type == "change":
 		if json.Unmarshal(req.Payload, &strVal) == nil {
@@ -1695,16 +2015,16 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 			s.newChildSummary = strVal.Value
 			s.mu.Unlock()
 		}
-		return false
+		return false, nil
 
 	case req.NodeID == "new_child_assign_me" && req.Type == "change":
 		if json.Unmarshal(req.Payload, &boolVal) == nil {
 			s.mu.Lock()
 			s.newChildAssignMe = boolVal.Value
 			s.mu.Unlock()
-			return true
+			return true, nil
 		}
-		return false
+		return false, nil
 
 	case req.NodeID == "create_child_submit" && req.Type == "activate":
 		s.mu.Lock()
@@ -1714,10 +2034,10 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 		s.mu.Unlock()
 		if summary == "" {
 			s.setError("请输入子任务标题")
-			return true
+			return true, nil
 		}
 		s.handleWebMessage(ctx, wsMessage{Op: "create_child", Key: parentKey, Summary: summary, AssignMe: assignMe})
-		return true
+		return true, nil
 
 	case req.NodeID == "comment_input" && req.Type == "change":
 		if json.Unmarshal(req.Payload, &strVal) == nil {
@@ -1725,7 +2045,7 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 			s.commentDraft = strVal.Value
 			s.mu.Unlock()
 		}
-		return false
+		return false, nil
 
 	case req.NodeID == "comment_submit" && req.Type == "activate":
 		s.mu.Lock()
@@ -1733,7 +2053,7 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 		body := strings.TrimSpace(s.commentDraft)
 		s.mu.Unlock()
 		s.handleWebMessage(ctx, wsMessage{Op: "add_comment", Key: key, Comment: body})
-		return true
+		return true, nil
 
 	case req.NodeID == "worklog_time" && req.Type == "change":
 		if json.Unmarshal(req.Payload, &strVal) == nil {
@@ -1741,7 +2061,7 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 			s.worklogTime = strVal.Value
 			s.mu.Unlock()
 		}
-		return false
+		return false, nil
 
 	case req.NodeID == "worklog_comment" && req.Type == "change":
 		if json.Unmarshal(req.Payload, &strVal) == nil {
@@ -1749,14 +2069,14 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 			s.worklogComment = strVal.Value
 			s.mu.Unlock()
 		}
-		return false
+		return false, nil
 
 	case strings.HasPrefix(req.NodeID, "wl_preset:") && req.Type == "activate":
 		s.mu.Lock()
 		s.worklogTime = strings.TrimPrefix(req.NodeID, "wl_preset:")
 		s.markViewsDirtyLocked()
 		s.mu.Unlock()
-		return true
+		return true, nil
 
 	case req.NodeID == "worklog_submit" && req.Type == "activate":
 		s.mu.Lock()
@@ -1768,22 +2088,22 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 		comment := strings.TrimSpace(s.worklogComment)
 		s.mu.Unlock()
 		s.handleWebMessage(ctx, wsMessage{Op: "log_time", Key: key, TimeSpent: spent, Comment: comment})
-		return true
+		return true, nil
 
 	case strings.HasPrefix(req.NodeID, "tr_field:") && req.Type == "change":
 		if json.Unmarshal(req.Payload, &strVal) == nil {
 			fieldKey := strings.TrimPrefix(req.NodeID, "tr_field:")
-			return s.setPendingTransitionField(fieldKey, strVal.Value)
+			return s.setPendingTransitionField(fieldKey, strVal.Value), nil
 		}
-		return false
+		return false, nil
 
 	case req.NodeID == "tr_confirm" && req.Type == "activate":
 		s.handleWebMessage(ctx, wsMessage{Op: "transition_confirm"})
-		return true
+		return true, nil
 
 	case req.NodeID == "tr_cancel" && req.Type == "activate":
 		s.cancelPendingTransition()
-		return true
+		return true, nil
 
 	case strings.HasPrefix(req.NodeID, "tr:") && req.Type == "activate":
 		tid := strings.TrimPrefix(req.NodeID, "tr:")
@@ -1791,7 +2111,7 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 		key := s.activeKey
 		s.mu.Unlock()
 		s.handleWebMessage(ctx, wsMessage{Op: "transition", Key: key, TransitionID: tid})
-		return true
+		return true, nil
 
 	case req.Type == "activate":
 		// open:<KEY>, kid:<idx>:<KEY>, sib:<idx>:<KEY>, sb:<idx>:<KEY>
@@ -1799,19 +2119,19 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 		key := strings.ToUpper(parts[len(parts)-1])
 		if jiraKeyExactRe.MatchString(key) {
 			if s.isAlreadyActive(key) {
-				return false
+				return false, nil
 			}
 			s.handleWebMessage(ctx, wsMessage{Op: "select_issue", Key: key})
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func (s *jiraWorkspaceSession) isAlreadyActive(key string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.loading && s.activeIssue != nil && strings.EqualFold(s.activeKey, key)
+	return !s.loading && s.activeIssue != nil && !s.activeIssue.Partial && strings.EqualFold(s.activeKey, key)
 }
 
 func (s *jiraWorkspaceSession) handleWebMessage(ctx context.Context, msg wsMessage) {
@@ -1823,16 +2143,7 @@ func (s *jiraWorkspaceSession) handleWebMessage(ctx context.Context, msg wsMessa
 
 	switch msg.Op {
 	case "select_issue":
-		key := strings.ToUpper(strings.TrimSpace(msg.Key))
-		if !jiraKeyExactRe.MatchString(key) {
-			s.setError("无效的工单号")
-			return
-		}
-		s.setNotice("", "")
-		selSeq := s.nextSelectSeq()
-		s.runAsyncOrSync(ctx, "正在加载 "+key+"…", false, false, func(runCtx context.Context, _ uint64) {
-			_ = s.selectIssueForSeq(runCtx, key, selSeq)
-		})
+		s.selectIssueWithSWR(ctx, msg.Key, false, false)
 
 	case "close_tab":
 		key := strings.ToUpper(strings.TrimSpace(msg.Key))
@@ -1851,10 +2162,7 @@ func (s *jiraWorkspaceSession) handleWebMessage(ctx context.Context, msg wsMessa
 		s.markViewsDirtyLocked()
 		s.mu.Unlock()
 		if nextKey != "" {
-			selSeq := s.nextSelectSeq()
-			s.runAsyncOrSync(ctx, "正在加载 "+nextKey+"…", false, false, func(runCtx context.Context, _ uint64) {
-				_ = s.selectIssueForSeq(runCtx, nextKey, selSeq)
-			})
+			s.selectIssueWithSWR(ctx, nextKey, false, false)
 		}
 
 	case "toggle_expand":
@@ -1888,7 +2196,7 @@ func (s *jiraWorkspaceSession) handleWebMessage(ctx context.Context, msg wsMessa
 		s.markViewsDirtyLocked()
 		s.mu.Unlock()
 		s.runAsyncOrSync(ctx, "正在切换视图…", false, false, func(runCtx context.Context, _ uint64) {
-			_ = s.reloadSidebarForSeq(runCtx, sbSeq)
+			_ = s.reloadSidebarForSeq(runCtx, sbSeq, false)
 		})
 
 	case "search":
@@ -1900,7 +2208,7 @@ func (s *jiraWorkspaceSession) handleWebMessage(ctx context.Context, msg wsMessa
 		s.markViewsDirtyLocked()
 		s.mu.Unlock()
 		s.runAsyncOrSync(ctx, "正在搜索 Jira 工单…", false, false, func(runCtx context.Context, _ uint64) {
-			_ = s.reloadSidebarForSeq(runCtx, sbSeq)
+			_ = s.reloadSidebarForSeq(runCtx, sbSeq, false)
 		})
 
 	case "refresh":
@@ -2010,6 +2318,7 @@ func (s *jiraWorkspaceSession) handleWebMessage(ctx context.Context, msg wsMessa
 			s.selectSeq++
 			selSeq := s.selectSeq
 			s.mu.Unlock()
+			cl.jiraCache.invalidateIssue(key)
 			_ = s.selectIssueForSeq(runCtx, key, selSeq)
 			s.setNotice(key+" 已添加评论", "ok")
 		})

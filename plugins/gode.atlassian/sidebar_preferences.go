@@ -222,7 +222,14 @@ func (p *AtlassianPlugin) recordReading(cl *CloudClient, doc *godeplugin.Documen
 	})
 	for _, issue := range cl.sidebar.issueLinks() {
 		if hasRef(issue.Pages, id) {
-			doc.Details.Related = append(doc.Details.Related, godeplugin.LinkedItem{ID: issue.Key, Title: issue.Key, Subtitle: issue.Title, DocumentURI: pluginRoot + "jira/" + issue.Key, SidebarTab: "jira"})
+			doc.Details.Related = append(doc.Details.Related, godeplugin.LinkedItem{
+				ID:          issue.Key,
+				Title:       issue.Key,
+				Subtitle:    issue.Title,
+				DocumentURI: pluginRoot + "jira/" + issue.Key,
+				ClickAction: &godeplugin.ActionButton{ID: "open_workspace", Label: "在工作台打开", Payload: issue.Key},
+				SidebarTab:  "jira",
+			})
 		}
 	}
 }
@@ -243,6 +250,23 @@ func (p *AtlassianPlugin) recordIssue(cl *CloudClient, doc godeplugin.DocumentVi
 			entry.Pages = append(entry.Pages, sidebarRef{ID: id, Title: li.Title})
 		}
 	}
+	p.recordIssuePages(cl, entry)
+}
+
+func (p *AtlassianPlugin) recordWorkspaceIssueLinks(cl *CloudClient, detail *wsIssueDetail) {
+	if cl == nil || detail == nil || !jiraKeyExactRe.MatchString(detail.Key) {
+		return
+	}
+	entry := issuePages{Key: detail.Key, Title: detail.Summary}
+	for _, doc := range detail.LinkedDocs {
+		if validWikiID(doc.PageID) {
+			entry.Pages = append(entry.Pages, sidebarRef{ID: doc.PageID, Title: doc.Title})
+		}
+	}
+	p.recordIssuePages(cl, entry)
+}
+
+func (p *AtlassianPlugin) recordIssuePages(cl *CloudClient, entry issuePages) {
 	s := &cl.sidebar
 	s.mu.Lock()
 	s.links = slices.DeleteFunc(s.links, func(l issuePages) bool { return l.Key == entry.Key })
