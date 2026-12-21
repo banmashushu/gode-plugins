@@ -16,12 +16,12 @@ https://raw.githubusercontent.com/banmashushu/gode-plugins/main/index.json
 
 | 插件 | 支持的功能 | 获取方式 |
 | --- | --- | --- |
-| [Atlassian Cloud](plugins/gode.atlassian/README.md) | Jira 工单、Confluence 文档、工时与排期 | 已上架 · [v0.3.2](https://github.com/banmashushu/gode-plugins/releases/tag/atlassian-v0.3.2) · [注册分片](registry/gode.atlassian.json) |
-| [Spreadsheet](plugins/gode.spreadsheet/README.md) | CSV、TSV 和多工作表 XLSX 的原生网格编辑 | 已上架 · [v0.2.0](https://github.com/banmashushu/gode-plugins/releases/tag/spreadsheet-v0.2.0) · [注册分片](registry/gode.spreadsheet.json) |
-| [Diagram Canvas](plugins/gode.canvas/README.md) | `.drawing` 离线画布、原生备选界面和项目面板 | 已上架 · [v0.1.0](https://github.com/banmashushu/gode-plugins/releases/tag/canvas-v0.1.0) · [注册分片](registry/gode.canvas.json) |
+| [Atlassian Cloud](plugins/gode.atlassian/README.md) | Jira 原生 `ui.widgets/1` 工作台、Confluence 文档、工时排期三端联动与 SWR 缓存 | 已上架 · [v0.4.0](https://github.com/banmashushu/gode-plugins/releases/tag/atlassian-v0.4.0) · [注册分片](registry/gode.atlassian.json) |
+| [Spreadsheet](plugins/gode.spreadsheet/README.md) | CSV、TSV 和多工作表 XLSX 的原生网格编辑 | 已上架 · [v0.2.1](https://github.com/banmashushu/gode-plugins/releases/tag/spreadsheet-v0.2.1) · [注册分片](registry/gode.spreadsheet.json) |
+| [Diagram Canvas](plugins/gode.canvas/README.md) | `.drawing` 原生画布、WebView 备选界面和项目面板 | 已上架 · [v0.1.1](https://github.com/banmashushu/gode-plugins/releases/tag/canvas-v0.1.1) · [注册分片](registry/gode.canvas.json) |
 | [Slack](plugins/gode.slack/README.md) | 纯原生 `ui.widgets/1` 聊天工作台、私信排序/隐藏、AI 排查联动与 MCP 工具 | 已上架 · [v0.1.9](https://github.com/banmashushu/gode-plugins/releases/tag/slack-v0.1.9) · [注册分片](registry/gode.slack.json) |
 
-Spreadsheet 和 Diagram Canvas 需要 [Gode v0.7.16](https://github.com/banmashushu/gode/releases/tag/v0.7.16) 或更高版本。在「设置 → 插件市场 → 发现市场」点击「刷新市场」，搜索插件名并安装。右键文件选择「打开方式」即可使用。
+Spreadsheet 和 Diagram Canvas 需要 [Gode v0.7.16](https://github.com/banmashushu/gode/releases/tag/v0.7.16) 或更高版本；Atlassian Cloud 的侧栏/文档/排期直连工作台（`ClickAction`）与原生按钮派发宿主动作（`action/1`）需要 [Gode v0.7.30](https://github.com/banmashushu/gode/releases/tag/v0.7.30) 或更高版本（旧版 Gode 自动兼容回退）。在「设置 → 插件市场 → 发现市场」点击「刷新市场」，搜索插件名并安装。右键文件选择「打开方式」即可使用。
 
 安装时 Gode 校验归档 SHA-256，并在需要授权时列出权限。插件是以当前用户身份运行的本机程序，**没有操作系统级沙箱**。请只运行你信任的构建。
 
@@ -37,6 +37,7 @@ Plugin Platform v2 沿用 **Protocol v1**。清单 `gode-plugin.json` 仍写 `"e
 | 开发离线 WebView 或工具面板 | `RegisterSurface` 注册渲染方式，`RegisterPanel` 注册 `contributes.panels` 中的面板 | [Canvas 清单](plugins/gode.canvas/gode-plugin.json) · [注册代码](plugins/gode.canvas/main.go) |
 | 添加菜单、快捷键、事件通知 | 声明 `menus`、`keybindings`、`subscriptions`，在 `Initialize` 中协商能力 | [命令和能力协商](plugins/gode.canvas/main.go) · [事件接口](pkg/godeplugin/events.go) |
 | 浏览工作区或保存偏好 | 从 `Session.Event` 返回请求，在 `EffectResult` 中处理结果 | [工作区服务](pkg/godeplugin/surface_extensions.go) · [SDK 示例](pkg/godeplugin/README.md#面板页面与工作区服务) |
+| 侧栏/文档/排期直连面板 & 原生按钮触发宿主动作 | `ViewItem`/`LinkedItem`/`ScheduleTask` 声明 `ClickAction`；协商 `action/1` 并由原生按钮返回 `plugin.action` 效果 | [Atlassian 工作台](plugins/gode.atlassian/workspace_panel.go) · [侧栏联动](plugins/gode.atlassian/sidebar_jira.go) · [SDK 说明](pkg/godeplugin/README.md#面板页面与工作区服务) |
 
 **接入时先对齐三个位置的编辑器 ID。** 以 Spreadsheet 的 CSV 编辑器为例，清单中 `contributes.editors[].id`、Go 代码中 `RegisterGridEditor` 的第一个参数、[回放文件](plugins/gode.spreadsheet/gode-plugin.test.json)中的 `providerId` 都是 `delimited`。插件本身的 ID 是 `gode.spreadsheet`。
 
