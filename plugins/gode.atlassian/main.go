@@ -19,6 +19,7 @@ func main() {
 	if err := srv.RegisterSurface(jiraWorkspacePanelID, plugin, godeplugin.SurfaceOptions{
 		Panel:   true,
 		Native:  true,
+		Widgets: true,
 		WebView: true,
 	}); err != nil {
 		fmt.Fprintf(os.Stderr, "gode-plugin-atlassian failed to register jira workspace panel: %v\n", err)
