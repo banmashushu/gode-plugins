@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-21T06:26:43Z",
+  "generatedAt": "2026-12-21T06:48:24Z",
   "plugins": [
     {
       "id": "gode.atlassian",
@@ -380,8 +380,101 @@
       ],
       "summary": "用离线画布编辑流程图，可在原生界面调整节点。附项目文件面板、事件记录和操作说明。",
       "homepage": "https://github.com/banmashushu/gode-plugins",
-      "latest": "0.1.0",
+      "latest": "0.1.1",
       "versions": [
+        {
+          "version": "0.1.1",
+          "protocolVersion": 1,
+          "permissions": [
+            "document:read",
+            "document:write",
+            "ui:webview",
+            "workspace:read",
+            "storage:read-write"
+          ],
+          "artifacts": {
+            "darwin-arm64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/canvas-v0.1.1/gode-plugin-canvas_0.1.1_darwin-arm64.tar.gz",
+              "sha256": "332f47036fe77642aa5eba75bccd79d6ca1b40d894e5d73e351f74ff4958af8e",
+              "size": 1373216
+            },
+            "darwin-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/canvas-v0.1.1/gode-plugin-canvas_0.1.1_darwin-amd64.tar.gz",
+              "sha256": "ac44de3d116c1c84a2bc361371dc66b316c27ee41fe3da5bcefa6acd8b341237",
+              "size": 1464660
+            },
+            "linux-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/canvas-v0.1.1/gode-plugin-canvas_0.1.1_linux-amd64.tar.gz",
+              "sha256": "8f08473370252ac110719db1a82f35fb63cc67f9fea25610a5bf321961b0c35d",
+              "size": 1438591
+            },
+            "linux-arm64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/canvas-v0.1.1/gode-plugin-canvas_0.1.1_linux-arm64.tar.gz",
+              "sha256": "0c1acbc7c46640e2629172bd2fbeb31975ab896527dec43cb938f2eb33010c0b",
+              "size": 1322325
+            },
+            "windows-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/canvas-v0.1.1/gode-plugin-canvas_0.1.1_windows-amd64.zip",
+              "sha256": "981b53c0a3b8b207ffe68a6b0dcf2d7f37b88798976a488a4c73f558f0292606",
+              "size": 1488498
+            }
+          },
+          "capabilityProfile": {
+            "providers": [
+              {
+                "point": "editor",
+                "id": "canvas",
+                "alternatives": [
+                  [
+                    "editor/1",
+                    "surface/1",
+                    "ui.canvas/1",
+                    "ui.native/1"
+                  ],
+                  [
+                    "editor/1",
+                    "surface/1",
+                    "ui.webview/1"
+                  ]
+                ]
+              },
+              {
+                "point": "panel",
+                "id": "library",
+                "alternatives": [
+                  [
+                    "panel/1",
+                    "surface/1",
+                    "ui.native/1"
+                  ]
+                ]
+              },
+              {
+                "point": "panel",
+                "id": "activity",
+                "alternatives": [
+                  [
+                    "panel/1",
+                    "surface/1",
+                    "ui.native/1"
+                  ]
+                ]
+              },
+              {
+                "point": "panel",
+                "id": "guide",
+                "alternatives": [
+                  [
+                    "panel/1",
+                    "surface/1",
+                    "ui.native/1"
+                  ]
+                ]
+              }
+            ]
+          },
+          "minGodeVersion": ">=0.7.20"
+        },
         {
           "version": "0.1.0",
           "protocolVersion": 1,
