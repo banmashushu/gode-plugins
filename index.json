@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-21T12:01:16Z",
+  "generatedAt": "2026-12-21T12:49:26Z",
   "plugins": [
     {
       "id": "gode.atlassian",
@@ -16,8 +16,86 @@
       ],
       "summary": "在 Gode 按视图筛选和排序 Jira 工单，收藏、检索 Confluence 文档，管理个人排期、工时和改动历史。",
       "homepage": "https://github.com/banmashushu/gode-plugins",
-      "latest": "0.4.0",
+      "latest": "0.4.1",
       "versions": [
+        {
+          "version": "0.4.1",
+          "protocolVersion": 1,
+          "permissions": [
+            "network:https://*.atlassian.net",
+            "network:https://auth.atlassian.com",
+            "network:https://api.atlassian.com",
+            "network:https://*.workers.dev",
+            "secrets:read-write",
+            "workspace:read",
+            "ai:invoke",
+            "workflow:run",
+            "mcp:register",
+            "ui:webview"
+          ],
+          "artifacts": {
+            "darwin-arm64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.4.1/gode-plugin-atlassian_0.4.1_darwin-arm64.tar.gz",
+              "sha256": "dae8c623335aa50c56bdf042f863c72a414e1678af310acf654f7d7c8230dd93",
+              "size": 3343324
+            },
+            "darwin-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.4.1/gode-plugin-atlassian_0.4.1_darwin-amd64.tar.gz",
+              "sha256": "75c3cabf9cd417812eb19269fe06e31fc4f93deec96f65fab6a33573a9e72d9b",
+              "size": 3573438
+            },
+            "linux-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.4.1/gode-plugin-atlassian_0.4.1_linux-amd64.tar.gz",
+              "sha256": "70c9a22e6223610ff1c34977c7041610207e33aebfb7559bc7c6473363186aa4",
+              "size": 3511699
+            },
+            "linux-arm64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.4.1/gode-plugin-atlassian_0.4.1_linux-arm64.tar.gz",
+              "sha256": "1e49c41dbc5eea41c1792c6477311388e8a935b871542562f301ebbe7dc00176",
+              "size": 3213596
+            },
+            "windows-amd64": {
+              "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.4.1/gode-plugin-atlassian_0.4.1_windows-amd64.zip",
+              "sha256": "e9a82b24e0a7f685ce1bdd646265a6c28e5a46d88fca5847569b54a734303157",
+              "size": 3569432
+            }
+          },
+          "capabilityProfile": {
+            "providers": [
+              {
+                "point": "panel",
+                "id": "jira_workspace",
+                "alternatives": [
+                  [
+                    "panel/1",
+                    "surface/1",
+                    "ui.native/1",
+                    "ui.widgets/1"
+                  ],
+                  [
+                    "panel/1",
+                    "surface/1",
+                    "ui.webview/1"
+                  ]
+                ]
+              },
+              {
+                "point": "panel",
+                "id": "workload_panel",
+                "alternatives": [
+                  [
+                    "panel/1",
+                    "surface/1",
+                    "ui.native/1",
+                    "ui.widgets/1"
+                  ]
+                ]
+              }
+            ],
+            "legacy": true
+          },
+          "minGodeVersion": ">=0.6.13"
+        },
         {
           "version": "0.4.0",
           "protocolVersion": 1,
