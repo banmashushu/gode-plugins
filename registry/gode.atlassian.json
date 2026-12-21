@@ -12,8 +12,74 @@
   ],
   "summary": "在 Gode 按视图筛选和排序 Jira 工单，收藏、检索 Confluence 文档，管理个人排期、工时和改动历史。",
   "homepage": "https://github.com/banmashushu/gode-plugins",
-  "latest": "0.3.3",
+  "latest": "0.3.4",
   "versions": [
+    {
+      "version": "0.3.4",
+      "protocolVersion": 1,
+      "permissions": [
+        "network:https://*.atlassian.net",
+        "network:https://auth.atlassian.com",
+        "network:https://api.atlassian.com",
+        "network:https://*.workers.dev",
+        "secrets:read-write",
+        "workspace:read",
+        "ai:invoke",
+        "workflow:run",
+        "mcp:register",
+        "ui:webview"
+      ],
+      "artifacts": {
+        "darwin-arm64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.3.4/gode-plugin-atlassian_0.3.4_darwin-arm64.tar.gz",
+          "sha256": "502877261e8c56ca7b808defca5fb9042a0f1a35ee15b63f62ecd4c60218e8d1",
+          "size": 3240798
+        },
+        "darwin-amd64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.3.4/gode-plugin-atlassian_0.3.4_darwin-amd64.tar.gz",
+          "sha256": "8d600e684ccceac21149d8aec5c4ed250c13971a887e1ff44ba73c709b38b6a0",
+          "size": 3464722
+        },
+        "linux-amd64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.3.4/gode-plugin-atlassian_0.3.4_linux-amd64.tar.gz",
+          "sha256": "acaa83f56ab412c361daa92972b73952002538a5594e72cfb49a0d333a361af7",
+          "size": 3405296
+        },
+        "linux-arm64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.3.4/gode-plugin-atlassian_0.3.4_linux-arm64.tar.gz",
+          "sha256": "029b9f1f57c400b80beb2446cbff2348fecc55f1ea29db35232dc3671fcaeba4",
+          "size": 3116239
+        },
+        "windows-amd64": {
+          "url": "https://github.com/banmashushu/gode-plugins/releases/download/atlassian-v0.3.4/gode-plugin-atlassian_0.3.4_windows-amd64.zip",
+          "sha256": "eff3933493c1b27cb88f30eba7b55c500fdcba713fcb32e613a7b4200fc86a1c",
+          "size": 3463131
+        }
+      },
+      "capabilityProfile": {
+        "providers": [
+          {
+            "point": "panel",
+            "id": "jira_workspace",
+            "alternatives": [
+              [
+                "panel/1",
+                "surface/1",
+                "ui.native/1",
+                "ui.widgets/1"
+              ],
+              [
+                "panel/1",
+                "surface/1",
+                "ui.webview/1"
+              ]
+            ]
+          }
+        ],
+        "legacy": true
+      },
+      "minGodeVersion": ">=0.6.13"
+    },
     {
       "version": "0.3.3",
       "protocolVersion": 1,
