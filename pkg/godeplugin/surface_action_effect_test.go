@@ -28,10 +28,12 @@ func TestPluginActionEffectValidation(t *testing.T) {
 		t.Fatal("expected unsupported capability error when action/1 is missing")
 	}
 
+	// Non-button activation must be rejected.
 	if err := ValidateEffectsForTree(btnTree, EventRequest{ViewID: "main", NodeID: "lbl", Type: "activate"}, valid, caps); err == nil {
 		t.Fatal("expected rejection for non-button node")
 	}
 
+	// Empty actionId or mixed fields must be rejected.
 	invalidCases := []Effect{
 		{ID: "a", Type: "plugin.action"},
 		{ID: "a2", Type: "plugin.action", ActionID: "   "},
