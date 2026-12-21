@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,7 @@ type AtlassianPlugin struct {
 
 	mu                sync.RWMutex
 	server            *godeplugin.Server
+	hasEvents         bool
 	client            *CloudClient
 	authMode          string
 	siteURL           string
@@ -67,6 +69,12 @@ func (p *AtlassianPlugin) SetServer(s *godeplugin.Server) {
 	p.mu.Lock()
 	p.server = s
 	p.mu.Unlock()
+}
+
+func (p *AtlassianPlugin) eventsEnabled() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.server != nil && p.hasEvents
 }
 
 func (p *AtlassianPlugin) notifyHost(level, message string) {
@@ -190,8 +198,18 @@ func (p *AtlassianPlugin) applyConfig(cfg, sec map[string]string) {
 	p.restoreSidebarLocked(cfg)
 }
 
-func (p *AtlassianPlugin) Shutdown(_ context.Context) error {
+func (p *AtlassianPlugin) Shutdown(ctx context.Context) error {
 	p.cancelPendingOAuth()
+	p.workspaceMu.Lock()
+	sessions := make([]*jiraWorkspaceSession, 0, len(p.workspaceSessions))
+	for _, s := range p.workspaceSessions {
+		sessions = append(sessions, s)
+	}
+	p.workspaceSessions = nil
+	p.workspaceMu.Unlock()
+	for _, s := range sessions {
+		_ = s.Close(ctx)
+	}
 	return nil
 }
 
@@ -202,11 +220,13 @@ func (p *AtlassianPlugin) getClient() (*CloudClient, string, string) {
 }
 
 func (p *AtlassianPlugin) Initialize(_ context.Context, params godeplugin.InitParams) (godeplugin.InitResult, error) {
+	negotiated := godeplugin.NegotiateCapabilities(params.HostCapabilities, []string{godeplugin.CapabilityEvents})
+	p.mu.Lock()
 	if params.Locale != "" {
-		p.mu.Lock()
 		p.locale = params.Locale
-		p.mu.Unlock()
 	}
+	p.hasEvents = slices.Contains(negotiated, godeplugin.CapabilityEvents)
+	p.mu.Unlock()
 	p.applyConfig(params.Config, params.Secrets)
 	cl, _, _ := p.getClient()
 	p.mu.RLock()
@@ -229,8 +249,9 @@ func (p *AtlassianPlugin) Initialize(_ context.Context, params godeplugin.InitPa
 	}
 	return godeplugin.InitResult{
 		Name:            "Atlassian Cloud (Confluence & Jira)",
-		Version:         "0.3.3",
+		Version:         "0.3.5",
 		ProtocolVersion: godeplugin.ProtocolVersion,
+		Capabilities:    negotiated,
 		StatusText:      status,
 		Connected:       connected,
 	}, nil

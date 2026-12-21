@@ -649,3 +649,476 @@ func TestJiraWorkspaceServerViewVersionLifecycle(t *testing.T) {
 		t.Fatalf("expected ViewVersion=1 after detach+reopen, got %+v err=%v", vrReopen, err)
 	}
 }
+
+func TestJiraWorkspaceUXOptimizationsEndToEnd(t *testing.T) {
+	var mu sync.Mutex
+	issue100Hits := 0
+	var gotResolutionID string
+
+	p := sidebarPlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/rest/api/3/myself":
+			io.WriteString(w, `{"accountId":"acc-1","displayName":"张三"}`)
+		case r.URL.Path == "/rest/api/3/search/jql":
+			var req struct{ JQL string }
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if strings.Contains(req.JQL, "parent = PROJ-100") {
+				io.WriteString(w, `{"issues":[
+					{"key":"PROJ-101","fields":{"summary":"已完成子任务","issuetype":{"name":"子任务","subtask":true},"status":{"name":"已完成","statusCategory":{"key":"done"}},"assignee":{"accountId":"acc-1","displayName":"张三"}}},
+					{"key":"PROJ-102","fields":{"summary":"未完成我的子任务","issuetype":{"name":"子任务","subtask":true},"status":{"name":"进行中","statusCategory":{"key":"indeterminate"}},"assignee":{"accountId":"acc-1","displayName":"张三"}}},
+					{"key":"PROJ-103","fields":{"summary":"未完成他人子任务","issuetype":{"name":"子任务","subtask":true},"status":{"name":"待办","statusCategory":{"key":"new"}},"assignee":{"accountId":"acc-2","displayName":"李四"}}}
+				],"isLast":true}`)
+				return
+			}
+			io.WriteString(w, `{"issues":[
+				{"key":"PROJ-100","fields":{"summary":"主任务","issuetype":{"name":"Story"},"status":{"name":"进行中","statusCategory":{"key":"indeterminate"}},"subtasks":[{"key":"PROJ-101"},{"key":"PROJ-102"},{"key":"PROJ-103"}]}}
+			],"isLast":true}`)
+		case r.URL.Path == "/rest/api/3/issue/PROJ-100":
+			if r.URL.Query().Get("fields") == "resolution" {
+				io.WriteString(w, `{"fields":{"resolution":null}}`)
+				return
+			}
+			mu.Lock()
+			issue100Hits++
+			mu.Unlock()
+			io.WriteString(w, `{
+				"key":"PROJ-100",
+				"fields":{
+					"summary":"主任务",
+					"issuetype":{"name":"Story"},
+					"status":{"name":"进行中","statusCategory":{"key":"indeterminate"}},
+					"subtasks":[{"key":"PROJ-101"},{"key":"PROJ-102"},{"key":"PROJ-103"}],
+					"comment":{"comments":[
+						{"id":"c1","author":{"displayName":"张三"},"created":"2026-12-20T10:00:00.000+0800","body":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"最早评论"}]}]}},
+						{"id":"c2","author":{"displayName":"李四"},"created":"2026-12-21T10:00:00.000+0800","body":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"最新评论"}]}]}}
+					]}
+				}
+			}`)
+		case r.URL.Path == "/rest/api/3/issue/PROJ-102":
+			io.WriteString(w, `{
+				"key":"PROJ-102",
+				"fields":{
+					"summary":"未完成我的子任务",
+					"issuetype":{"name":"子任务","subtask":true},
+					"status":{"name":"进行中","statusCategory":{"key":"indeterminate"}},
+					"parent":{"key":"PROJ-100","fields":{"summary":"主任务","issuetype":{"name":"Story"}}}
+				}
+			}`)
+		case r.URL.Path == "/rest/api/3/issue/PROJ-100/transitions" && r.Method == http.MethodGet:
+			io.WriteString(w, `{"transitions":[{
+				"id":"31",
+				"name":"完成",
+				"to":{"name":"已完成","statusCategory":{"key":"done"}},
+				"fields":{
+					"resolution":{
+						"name":"解决方案",
+						"required":true,
+						"operations":["set"],
+						"schema":{"type":"resolution"},
+						"allowedValues":[{"id":"10000","name":"Done"}]
+					}
+				}
+			}]}`)
+		case r.URL.Path == "/rest/api/3/issue/PROJ-102/transitions" && r.Method == http.MethodGet:
+			io.WriteString(w, `{"transitions":[]}`)
+		case r.URL.Path == "/rest/api/3/issue/PROJ-100/transitions" && r.Method == http.MethodPost:
+			var body struct {
+				Fields struct {
+					Resolution struct {
+						ID string `json:"id"`
+					} `json:"resolution"`
+				} `json:"fields"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			gotResolutionID = body.Fields.Resolution.ID
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}, nil)
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	srv := godeplugin.NewServer(outW, p)
+	if err := srv.RegisterSurface(jiraWorkspacePanelID, p, godeplugin.SurfaceOptions{
+		Panel: true, Native: true, WebView: true, Widgets: true,
+	}); err != nil {
+		t.Fatalf("RegisterSurface: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx, inR) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = inW.Close()
+		_ = outR.Close()
+		<-done
+	})
+
+	br := bufio.NewReader(outR)
+	call := func(id int, method string, params any) godeplugin.RPCMessage {
+		t.Helper()
+		rawParams, _ := json.Marshal(params)
+		rawID, _ := json.Marshal(id)
+		if err := godeplugin.WriteMessage(inW, godeplugin.RPCMessage{
+			JSONRPC: "2.0", ID: rawID, Method: method, Params: rawParams,
+		}); err != nil {
+			t.Fatalf("WriteMessage(%s): %v", method, err)
+		}
+		for {
+			raw, err := godeplugin.ReadMessage(br)
+			if err != nil {
+				t.Fatalf("ReadMessage(%s): %v", method, err)
+			}
+			var msg godeplugin.RPCMessage
+			if err := json.Unmarshal(raw, &msg); err != nil {
+				t.Fatalf("Unmarshal(%s): %v", method, err)
+			}
+			if len(msg.ID) == 0 {
+				continue
+			}
+			if msg.Error != nil {
+				t.Fatalf("RPC %s error %d: %s", method, msg.Error.Code, msg.Error.Message)
+			}
+			return msg
+		}
+	}
+
+	call(1, godeplugin.MethodInitialize, godeplugin.InitParams{
+		ProtocolVersion: godeplugin.ProtocolVersion,
+		HostCapabilities: []string{
+			godeplugin.CapabilitySurface,
+			godeplugin.CapabilityPanel,
+			godeplugin.CapabilityNative,
+			godeplugin.CapabilityProviders,
+			godeplugin.CapabilityWidgets,
+		},
+		Config:  map[string]string{"authMode": "api_token", "siteURL": p.siteURL, "email": "dev@example.com"},
+		Secrets: map[string]string{"apiToken": "tok"},
+	})
+
+	caps := godeplugin.CapabilityList{godeplugin.CapabilityNative, godeplugin.CapabilityWidgets}
+	call(2, godeplugin.MethodSurfaceOpen, godeplugin.OpenRequest{
+		SessionID: "ux-1", ProviderID: jiraWorkspacePanelID, Mode: "panel", Renderer: "native", RenderCapabilities: &caps,
+	})
+
+	getView := func(id int) godeplugin.ViewResult {
+		t.Helper()
+		m := call(id, godeplugin.MethodSurfaceView, godeplugin.ViewRequest{SessionID: "ux-1", ViewID: "main"})
+		var vr godeplugin.ViewResult
+		if err := json.Unmarshal(m.Result, &vr); err != nil {
+			t.Fatal(err)
+		}
+		return vr
+	}
+	sendEv := func(id int, opID string, ver uint64, nodeID, typ, payload string) godeplugin.EventResult {
+		t.Helper()
+		var raw json.RawMessage
+		if payload != "" {
+			raw = json.RawMessage(payload)
+		}
+		m := call(id, godeplugin.MethodSurfaceEvent, godeplugin.EventRequest{
+			SessionID: "ux-1", ViewID: "main", OpID: opID, ViewVersion: ver, NodeID: nodeID, Type: typ, Payload: raw,
+		})
+		var er godeplugin.EventResult
+		if err := json.Unmarshal(m.Result, &er); err != nil {
+			t.Fatal(err)
+		}
+		return er
+	}
+
+	// 1. Initial view has ViewVersion == 1, sidebar count badge, and required-field transition button "完成 → 已完成…".
+	vr := getView(3)
+	if vr.ViewVersion != 1 {
+		t.Fatalf("want initial ViewVersion=1, got %d", vr.ViewVersion)
+	}
+	raw, _ := json.Marshal(vr)
+	if !strings.Contains(string(raw), "1 条") || !strings.Contains(string(raw), "完成 → 已完成…") {
+		t.Fatalf("expected sidebar count badge and required-field transition button: %s", string(raw))
+	}
+
+	// 2. Typing into draft inputs returns Refresh: "none" and keeps ViewVersion unchanged.
+	er := sendEv(4, "op-search-draft", vr.ViewVersion, "search_input", "change", `{"value":"foo"}`)
+	if er.Refresh != "none" || er.ViewVersion != vr.ViewVersion {
+		t.Fatalf("expected Refresh=none for search_input change, got %+v", er)
+	}
+	er = sendEv(5, "op-child-draft", vr.ViewVersion, "new_child_summary", "change", `{"value":"draft child"}`)
+	if er.Refresh != "none" || er.ViewVersion != vr.ViewVersion {
+		t.Fatalf("expected Refresh=none for new_child_summary change, got %+v", er)
+	}
+
+	// 3. Re-selecting already-active PROJ-100 returns Refresh: "none" with zero extra Jira fetches.
+	mu.Lock()
+	hitsBefore := issue100Hits
+	mu.Unlock()
+	er = sendEv(6, "op-same-issue", vr.ViewVersion, "issue_tree", "tree.select", `{"id":"tr_root:PROJ-100"}`)
+	if er.Refresh != "none" {
+		t.Fatalf("expected Refresh=none when clicking active issue, got %+v", er)
+	}
+	mu.Lock()
+	hitsAfter := issue100Hits
+	mu.Unlock()
+	if hitsAfter != hitsBefore {
+		t.Fatalf("expected zero extra Jira requests for same issue, hits %d -> %d", hitsBefore, hitsAfter)
+	}
+
+	// 4. Filter children to "open" (2 items) and "mine" (2 items: PROJ-101 & PROJ-102).
+	er = sendEv(7, "op-flt-open", vr.ViewVersion, "children_filter", "select", `{"id":"open"}`)
+	vr = getView(8)
+	raw, _ = json.Marshal(vr)
+	if strings.Contains(string(raw), `"id":"kid:PROJ-101"`) || !strings.Contains(string(raw), `"id":"kid:PROJ-102"`) {
+		t.Fatalf("expected open filter to exclude done PROJ-101 and include PROJ-102: %s", string(raw))
+	}
+
+	// 5. Comments default to newest-first ("最新评论" before "最早评论") and toggle works.
+	sendEv(9, "op-tab-cm", vr.ViewVersion, "detail_tab", "select", `{"id":"comments"}`)
+	vr = getView(10)
+	raw, _ = json.Marshal(vr)
+	if strings.Index(string(raw), "最新评论") > strings.Index(string(raw), "最早评论") {
+		t.Fatalf("expected newest comment first by default: %s", string(raw))
+	}
+	sendEv(11, "op-cm-order", vr.ViewVersion, "comments_order_toggle", "activate", "")
+	vr = getView(12)
+	raw, _ = json.Marshal(vr)
+	if strings.Index(string(raw), "最早评论") > strings.Index(string(raw), "最新评论") {
+		t.Fatalf("expected oldest comment first after toggle: %s", string(raw))
+	}
+
+	// 6. Clicking required-field transition opens inline form; filling & confirming submits resolution.
+	sendEv(13, "op-tr-open", vr.ViewVersion, "tr:31", "activate", "")
+	vr = getView(14)
+	raw, _ = json.Marshal(vr)
+	if !strings.Contains(string(raw), "tr_form_card") || !strings.Contains(string(raw), "tr_field:resolution") {
+		t.Fatalf("expected inline transition form card: %s", string(raw))
+	}
+	sendEv(15, "op-tr-sel", vr.ViewVersion, "tr_field:resolution", "change", `{"value":"Done"}`)
+	vr = getView(16)
+	sendEv(17, "op-tr-confirm", vr.ViewVersion, "tr_confirm", "activate", "")
+	vr = getView(18)
+	mu.Lock()
+	resID := gotResolutionID
+	mu.Unlock()
+	if resID != "10000" {
+		t.Fatalf("expected resolution ID 10000 submitted, got %q", resID)
+	}
+	raw, _ = json.Marshal(vr)
+	if !strings.Contains(string(raw), "dismiss_notice") {
+		t.Fatalf("expected dismissible notice banner after transition: %s", string(raw))
+	}
+
+	// 7. Dismiss notice banner clears it.
+	sendEv(19, "op-dismiss", vr.ViewVersion, "dismiss_notice", "activate", "")
+	vr = getView(20)
+	raw, _ = json.Marshal(vr)
+	if strings.Contains(string(raw), "dismiss_notice") {
+		t.Fatalf("expected notice banner to disappear after dismiss: %s", string(raw))
+	}
+
+	// 8. Switching to PROJ-102 clears previous issue's new_child_summary draft.
+	sendEv(21, "op-tab-ov", vr.ViewVersion, "detail_tab", "select", `{"id":"overview"}`)
+	vr = getView(22)
+	sendEv(23, "op-switch-102", vr.ViewVersion, "children_list", "list.activate", `{"id":"kid:PROJ-102"}`)
+	vr = getView(24)
+	raw, _ = json.Marshal(vr)
+	if strings.Contains(string(raw), "draft child") {
+		t.Fatalf("expected draft input from PROJ-100 to be cleared on switch to PROJ-102: %s", string(raw))
+	}
+}
+
+func TestJiraWorkspaceAsyncOpenWithEventsCapability(t *testing.T) {
+	p := sidebarPlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/rest/api/3/myself":
+			io.WriteString(w, `{"accountId":"acc-1","displayName":"张三"}`)
+		case r.URL.Path == "/rest/api/3/search/jql":
+			io.WriteString(w, `{"issues":[{"key":"PROJ-100","fields":{"summary":"异步工单","issuetype":{"name":"Story"},"status":{"name":"进行中","statusCategory":{"key":"indeterminate"}}}}],"isLast":true}`)
+		case r.URL.Path == "/rest/api/3/issue/PROJ-100":
+			io.WriteString(w, `{"key":"PROJ-100","fields":{"summary":"异步工单","issuetype":{"name":"Story"},"status":{"name":"进行中","statusCategory":{"key":"indeterminate"}}}}`)
+		case strings.HasSuffix(r.URL.Path, "/transitions"):
+			io.WriteString(w, `{"transitions":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}, nil)
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	srv := godeplugin.NewServer(outW, p)
+	if err := srv.RegisterSurface(jiraWorkspacePanelID, p, godeplugin.SurfaceOptions{
+		Panel: true, Native: true, WebView: true, Widgets: true,
+	}); err != nil {
+		t.Fatalf("RegisterSurface: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx, inR) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = inW.Close()
+		_ = outR.Close()
+		<-done
+	})
+
+	br := bufio.NewReader(outR)
+	invalidated := make(chan struct{}, 8)
+	responses := make(chan godeplugin.RPCMessage, 16)
+	go func() {
+		for {
+			raw, err := godeplugin.ReadMessage(br)
+			if err != nil {
+				close(responses)
+				return
+			}
+			var msg godeplugin.RPCMessage
+			if json.Unmarshal(raw, &msg) != nil {
+				continue
+			}
+			if len(msg.ID) == 0 {
+				if msg.Method == godeplugin.MethodSurfaceInvalidate {
+					select {
+					case invalidated <- struct{}{}:
+					default:
+					}
+				}
+				continue
+			}
+			responses <- msg
+		}
+	}()
+
+	call := func(id int, method string, params any) godeplugin.RPCMessage {
+		t.Helper()
+		rawParams, _ := json.Marshal(params)
+		rawID, _ := json.Marshal(id)
+		if err := godeplugin.WriteMessage(inW, godeplugin.RPCMessage{
+			JSONRPC: "2.0", ID: rawID, Method: method, Params: rawParams,
+		}); err != nil {
+			t.Fatalf("WriteMessage(%s): %v", method, err)
+		}
+		msg, ok := <-responses
+		if !ok {
+			t.Fatalf("closed while waiting for %s", method)
+		}
+		if msg.Error != nil {
+			t.Fatalf("RPC %s error %d: %s", method, msg.Error.Code, msg.Error.Message)
+		}
+		return msg
+	}
+
+	call(1, godeplugin.MethodInitialize, godeplugin.InitParams{
+		ProtocolVersion: godeplugin.ProtocolVersion,
+		HostCapabilities: []string{
+			godeplugin.CapabilitySurface,
+			godeplugin.CapabilityPanel,
+			godeplugin.CapabilityNative,
+			godeplugin.CapabilityProviders,
+			godeplugin.CapabilityWidgets,
+			godeplugin.CapabilityEvents,
+		},
+		Config:  map[string]string{"authMode": "api_token", "siteURL": p.siteURL, "email": "dev@example.com"},
+		Secrets: map[string]string{"apiToken": "tok"},
+	})
+	caps := godeplugin.CapabilityList{godeplugin.CapabilityNative, godeplugin.CapabilityWidgets}
+	call(2, godeplugin.MethodSurfaceOpen, godeplugin.OpenRequest{
+		SessionID: "async-1", ProviderID: jiraWorkspacePanelID, Mode: "panel", Renderer: "native", RenderCapabilities: &caps,
+	})
+
+	// First view returns immediately with ViewVersion == 1 even while async load runs.
+	m1 := call(3, godeplugin.MethodSurfaceView, godeplugin.ViewRequest{SessionID: "async-1", ViewID: "main"})
+	var vr1 godeplugin.ViewResult
+	if err := json.Unmarshal(m1.Result, &vr1); err != nil || vr1.ViewVersion != 1 {
+		t.Fatalf("expected ViewVersion=1 on async open, got %+v err=%v", vr1, err)
+	}
+
+	// Wait for host invalidation notification or poll until loaded.
+	select {
+	case <-invalidated:
+	case <-t.Context().Done():
+	}
+
+	m2 := call(4, godeplugin.MethodSurfaceView, godeplugin.ViewRequest{SessionID: "async-1", ViewID: "main"})
+	var vr2 godeplugin.ViewResult
+	if err := json.Unmarshal(m2.Result, &vr2); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(vr2)
+	if !strings.Contains(string(raw), "异步工单") {
+		t.Fatalf("expected loaded issue after invalidation, got: %s", string(raw))
+	}
+}
+
+func TestJiraWorkspaceStaleSelectAndLongFieldsValidation(t *testing.T) {
+	longSummary := strings.Repeat("超长标题🚀", 60) // > 512 bytes
+	longLabel := strings.Repeat("超长标签", 25)    // > 64 bytes
+
+	p := sidebarPlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/rest/api/3/myself":
+			io.WriteString(w, `{"accountId":"acc-1","displayName":"张三"}`)
+		case r.URL.Path == "/rest/api/3/search/jql":
+			io.WriteString(w, `{"issues":[{"key":"PROJ-100","fields":{"summary":"工单A","issuetype":{"name":"Story"},"status":{"name":"进行中","statusCategory":{"key":"indeterminate"}}}}],"isLast":true}`)
+		case r.URL.Path == "/rest/api/3/issue/PROJ-100":
+			io.WriteString(w, `{"key":"PROJ-100","fields":{"summary":`+jsonQuote(longSummary)+`,"labels":["",`+jsonQuote(longLabel)+`,"backend"],"issuetype":{"name":"Story"},"status":{"name":"进行中","statusCategory":{"key":"indeterminate"}}}}`)
+		case r.URL.Path == "/rest/api/3/issue/PROJ-200":
+			io.WriteString(w, `{"key":"PROJ-200","fields":{"summary":"工单B","issuetype":{"name":"Story"},"status":{"name":"待办","statusCategory":{"key":"new"}}}}`)
+		case strings.HasSuffix(r.URL.Path, "/transitions"):
+			io.WriteString(w, `{"transitions":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}, nil)
+
+	sessIface, _, err := p.Open(t.Context(), godeplugin.OpenRequest{
+		SessionID:  "stale-1",
+		ProviderID: jiraWorkspacePanelID,
+		Mode:       "panel",
+		Renderer:   "native",
+		RenderCapabilities: &godeplugin.CapabilityList{
+			godeplugin.CapabilityNative,
+			godeplugin.CapabilityWidgets,
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := sessIface.(*jiraWorkspaceSession)
+	defer sess.Close(t.Context())
+
+	// View with >512B summary and >64B label + leading empty label MUST validate cleanly.
+	vr, err := sess.View(t.Context(), godeplugin.ViewRequest{SessionID: "stale-1", ViewID: "main"})
+	if err != nil {
+		t.Fatalf("View failed: %v", err)
+	}
+	if err := godeplugin.ValidateSurfaceViewWithCapabilities(vr, "native", []string{godeplugin.CapabilityNative, godeplugin.CapabilityWidgets}); err != nil {
+		t.Fatalf("ValidateSurfaceViewWithCapabilities failed on long fields: %v", err)
+	}
+	raw, _ := json.Marshal(vr)
+	if !strings.Contains(string(raw), "backend") {
+		t.Fatalf("expected non-empty label after blank label to be rendered: %s", string(raw))
+	}
+
+	// Stale selectIssueForSeq with an older sequence number MUST NOT overwrite PROJ-200.
+	seqOld := sess.nextSelectSeq()
+	seqNew := sess.nextSelectSeq()
+	if err := sess.selectIssueForSeq(t.Context(), "PROJ-200", seqNew); err != nil {
+		t.Fatalf("select PROJ-200 failed: %v", err)
+	}
+	if err := sess.selectIssueForSeq(t.Context(), "PROJ-100", seqOld); err != nil {
+		t.Fatalf("stale select PROJ-100 returned unexpected err: %v", err)
+	}
+	sess.mu.Lock()
+	gotActive := sess.activeKey
+	sess.mu.Unlock()
+	if gotActive != "PROJ-200" {
+		t.Fatalf("stale select overwrote activeKey: got %q, want PROJ-200", gotActive)
+	}
+}
+
+func jsonQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
