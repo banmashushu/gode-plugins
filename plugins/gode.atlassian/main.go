@@ -25,6 +25,14 @@ func main() {
 		fmt.Fprintf(os.Stderr, "gode-plugin-atlassian failed to register jira workspace panel: %v\n", err)
 		os.Exit(1)
 	}
+	if err := srv.RegisterSurface(workloadPanelID, plugin, godeplugin.SurfaceOptions{
+		Panel:   true,
+		Native:  true,
+		Widgets: true,
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "gode-plugin-atlassian failed to register workload panel: %v\n", err)
+		os.Exit(1)
+	}
 	if err := srv.Serve(ctx, os.Stdin); err != nil {
 		fmt.Fprintf(os.Stderr, "gode-plugin-atlassian exited with error: %v\n", err)
 		os.Exit(1)

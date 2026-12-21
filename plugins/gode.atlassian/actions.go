@@ -45,6 +45,7 @@ func (p *AtlassianPlugin) ExecuteAction(ctx context.Context, params godeplugin.A
 			p.client = NewOAuthCloudClient(OAuthClientOptions{ProxyURL: proxyURL})
 		}
 		p.mu.Unlock()
+		p.resetWorkloadSessions(ctx)
 		connected := false
 		p.persistHostState(godeplugin.HostPersistStateParams{
 			Config: map[string]string{
@@ -109,6 +110,23 @@ func (p *AtlassianPlugin) ExecuteAction(ctx context.Context, params godeplugin.A
 		p.setWorkspaceTargetTab(ctx, targetKey, targetTab)
 		return godeplugin.ActionExecuteResult{
 			OpenSurface: &godeplugin.SurfaceTarget{ProviderID: jiraWorkspacePanelID},
+		}, nil
+	case "open_workload_panel":
+		raw := strings.TrimSpace(params.Payload)
+		rawPeriod, rawDate, _ := strings.Cut(raw, "|")
+		period, date := normalizeWorkloadTarget(rawPeriod, rawDate)
+		if p.widgetsPanelEnabled() {
+			p.setWorkloadTarget(ctx, period, date)
+			return godeplugin.ActionExecuteResult{
+				OpenSurface: &godeplugin.SurfaceTarget{ProviderID: workloadPanelID},
+			}, nil
+		}
+		anchor, err := time.Parse(time.DateOnly, date)
+		if err != nil {
+			anchor = time.Now()
+		}
+		return godeplugin.ActionExecuteResult{
+			OpenDocumentURI: workloadURI(period, anchor),
 		}, nil
 	case "open_legacy_issue":
 		key := strings.ToUpper(strings.TrimSpace(resolveIssueKey(params)))
@@ -216,6 +234,12 @@ func (p *AtlassianPlugin) ExecuteAction(ctx context.Context, params godeplugin.A
 	}
 	switch params.ActionID {
 	case "atlassian.workload":
+		if p.widgetsPanelEnabled() {
+			p.setWorkloadTarget(ctx, "week", time.Now().Format(time.DateOnly))
+			return godeplugin.ActionExecuteResult{
+				OpenSurface: &godeplugin.SurfaceTarget{ProviderID: workloadPanelID},
+			}, nil
+		}
 		return godeplugin.ActionExecuteResult{OpenDocumentURI: workloadURI("week", time.Now())}, nil
 	case "workload_today", "workload_prev", "workload_next", "workload_day", "workload_week", "workload_month":
 		if !strings.HasPrefix(params.Payload, pluginRoot+"workload/") {

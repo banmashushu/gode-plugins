@@ -98,6 +98,8 @@ type wsLinkedDoc struct {
 	PageID string `json:"pageId"`
 	Title  string `json:"title"`
 	URL    string `json:"url,omitempty"`
+	Kind   string `json:"kind,omitempty"` // "design" | "inline" | "remote"
+	Rank   int    `json:"rank,omitempty"`
 }
 
 type wsIssueDetail struct {
@@ -167,6 +169,7 @@ type jiraWorkspaceSession struct {
 	cacheStatus       string // "", "hit", "syncing", "partial"
 	detailTab         string // "overview" | "comments" | "worklog"
 	childFilter       string // "all" | "open" | "mine"
+	showAllDocs       bool
 	commentsNewest    bool
 	newChildSummary   string
 	newChildAssignMe  bool
@@ -231,10 +234,13 @@ func (p *AtlassianPlugin) setWorkspaceTargetTab(ctx context.Context, key, detail
 	}
 }
 
-// Open implements godeplugin.Provider for the Jira Workspace panel.
+// Open implements godeplugin.Provider for the Jira Workspace and Workload panels.
 func (p *AtlassianPlugin) Open(ctx context.Context, req godeplugin.OpenRequest, source godeplugin.Snapshot) (godeplugin.Session, godeplugin.State, error) {
 	if ctx.Err() != nil {
 		return nil, godeplugin.State{}, ctx.Err()
+	}
+	if req.Mode == "panel" && req.ProviderID == workloadPanelID && req.Source == nil && source == nil {
+		return p.openWorkloadPanel(ctx, req)
 	}
 	if req.Mode != "panel" || req.ProviderID != jiraWorkspacePanelID || req.Source != nil || source != nil {
 		return nil, godeplugin.State{}, &godeplugin.RPCError{Code: godeplugin.CodeUnsupported, Message: "不支持的面板入口"}
@@ -581,6 +587,14 @@ func (s *jiraWorkspaceSession) selectIssueForSeq(ctx context.Context, rawKey str
 		remoteCh <- remoteRes{links: links, err: e}
 	}()
 
+	planCh := make(chan []ConfluencePage, 1)
+	pCtx, pCancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+	defer pCancel()
+	go func() {
+		plans, _ := s.plugin.findPlans(pCtx, cl, issue)
+		planCh <- plans
+	}()
+
 	var childCh chan kidsRes
 	if len(issue.Fields.Subtasks) > 0 || isEpicIssueType(issue.Fields.IssueType) {
 		childCh = make(chan kidsRes, 1)
@@ -740,34 +754,91 @@ func (s *jiraWorkspaceSession) selectIssueForSeq(ctx context.Context, rawKey str
 		}
 	}
 
-	// Collect linked Confluence docs from Jira remote links + inline description/comment URLs.
-	seenDocs := make(map[string]bool)
-	addDoc := func(pid, title, linkURL string) {
+	// Collect linked Confluence docs from Jira remote links, inline URLs, and
+	// smart tech-spec discovery (findPlans) when no design doc is explicitly linked.
+	docsByID := make(map[string]wsLinkedDoc)
+	upsertDoc := func(pid, title, linkURL, kind string, rank int) {
 		pid = strings.TrimSpace(pid)
-		if !validWikiID(pid) || seenDocs[pid] || !godeplugin.ValidSurfaceID("open_doc:"+pid) {
+		if !validWikiID(pid) || !godeplugin.ValidSurfaceID("open_doc:"+pid) {
 			return
 		}
-		seenDocs[pid] = true
-		detail.LinkedDocs = append(detail.LinkedDocs, wsLinkedDoc{
+		cleanTitle := strings.TrimSpace(title)
+		if cleanTitle != "" && designTitle.MatchString(cleanTitle) && kind != "design" {
+			kind = "design"
+			if rank < 80 {
+				rank = 80
+			}
+		}
+		cleanURL := strings.TrimSpace(linkURL)
+		if existing, ok := docsByID[pid]; ok {
+			if cleanTitle != "" && (existing.Title == "" ||
+				strings.HasPrefix(existing.Title, "Confluence 文档 #") ||
+				rank > existing.Rank ||
+				(kind == "design" && !designTitle.MatchString(existing.Title))) {
+				existing.Title = cleanTitle
+			}
+			if rank > existing.Rank {
+				existing.Rank = rank
+				existing.Kind = kind
+			}
+			if cleanURL != "" && (existing.URL == "" || strings.Contains(existing.URL, "viewpage.action?pageId=")) {
+				existing.URL = cleanURL
+			}
+			docsByID[pid] = existing
+			return
+		}
+		docsByID[pid] = wsLinkedDoc{
 			PageID: pid,
-			Title:  cmp.Or(strings.TrimSpace(title), "Confluence 文档 #"+pid),
-			URL:    cmp.Or(strings.TrimSpace(linkURL), cl.SiteURL+"/wiki/pages/viewpage.action?pageId="+pid),
-		})
+			Title:  cmp.Or(cleanTitle, "Confluence 文档 #"+pid),
+			URL:    cmp.Or(cleanURL, cl.SiteURL+"/wiki/pages/viewpage.action?pageId="+pid),
+			Kind:   kind,
+			Rank:   rank,
+		}
 	}
 	if rl := <-remoteCh; rl.err == nil {
 		for _, item := range rl.links {
 			for _, pid := range ExtractConfluencePageIDs(item.Object.URL) {
-				addDoc(pid, item.Object.Title, item.Object.URL)
+				upsertDoc(pid, item.Object.Title, item.Object.URL, "remote", 10)
 			}
 		}
 	}
 	for _, pid := range ExtractConfluencePageIDs(descMD) {
-		addDoc(pid, "", "")
+		upsertDoc(pid, "", "", "inline", 40)
 	}
 	for _, cm := range detail.Comments {
 		for _, pid := range ExtractConfluencePageIDs(cm.Body) {
-			addDoc(pid, "", "")
+			upsertDoc(pid, "", "", "inline", 30)
 		}
+	}
+	hasDesign := false
+	for _, d := range docsByID {
+		if d.Kind == "design" || designTitle.MatchString(d.Title) {
+			hasDesign = true
+			break
+		}
+	}
+	if hasDesign || !s.isCurrentSelectSeq(expectedSeq) {
+		pCancel()
+	} else {
+		for _, pg := range <-planCh {
+			ext := cl.SiteURL + "/wiki/pages/viewpage.action?pageId=" + pg.ID
+			if pg.Links.WebUI != "" {
+				ext = joinWikiURL(cl.SiteURL, pg.Links.WebUI)
+			}
+			upsertDoc(pg.ID, pg.Title, ext, "design", 100+planRank(pg.Title, issue))
+		}
+	}
+	if len(docsByID) > 0 {
+		detail.LinkedDocs = make([]wsLinkedDoc, 0, len(docsByID))
+		for _, d := range docsByID {
+			detail.LinkedDocs = append(detail.LinkedDocs, d)
+		}
+		slices.SortStableFunc(detail.LinkedDocs, func(a, b wsLinkedDoc) int {
+			if c := cmp.Compare(b.Rank, a.Rank); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Title, b.Title)
+		})
 	}
 
 	cl.jiraCache.putDetail(detail, time.Now())
@@ -802,6 +873,7 @@ func (s *jiraWorkspaceSession) applyIssueDetail(detail *wsIssueDetail, expectedS
 		s.worklogComment = ""
 		s.pendingTransition = nil
 		s.childFilter = "all"
+		s.showAllDocs = false
 	}
 	s.tabMeta[detail.Key] = wsTabItem{Key: detail.Key, TypeKind: detail.TypeKind, Summary: detail.Summary}
 	if !slices.Contains(s.openTabs, detail.Key) {
@@ -906,6 +978,7 @@ func (s *jiraWorkspaceSession) snapshotViewModel() (wsViewModel, uint64, wsNativ
 		searchDraft:       s.searchDraft,
 		detailTab:         cmp.Or(s.detailTab, "overview"),
 		childFilter:       cmp.Or(s.childFilter, "all"),
+		showAllDocs:       s.showAllDocs,
 		commentsNewest:    s.commentsNewest,
 		newChildSummary:   s.newChildSummary,
 		newChildAssignMe:  s.newChildAssignMe,
@@ -986,6 +1059,7 @@ type wsNativeDrafts struct {
 	searchDraft       string
 	detailTab         string
 	childFilter       string
+	showAllDocs       bool
 	commentsNewest    bool
 	newChildSummary   string
 	newChildAssignMe  bool
@@ -1209,13 +1283,38 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 			})
 		}
 	} else {
+		sibDoneCount := 0
+		for _, sib := range iss.Siblings {
+			if sib.Done {
+				sibDoneCount++
+			}
+		}
 		if iss.Parent != nil {
 			pLabel := "↑ 返回父任务：" + iss.Parent.Key
 			if iss.Parent.Summary != "" {
 				pLabel += " · " + truncateRunes(iss.Parent.Summary, 48)
 			}
+			parentRowChildren := []godeplugin.Node{
+				{ID: "open:" + iss.Parent.Key, Type: "button", Props: godeplugin.NodeProps{Text: pLabel}, Events: []string{"activate"}},
+			}
+			if len(iss.Siblings) > 0 {
+				progTone := "muted"
+				if sibDoneCount == len(iss.Siblings) {
+					progTone = "success"
+				} else if sibDoneCount > 0 {
+					progTone = "accent"
+				}
+				parentRowChildren = append(parentRowChildren, godeplugin.Node{
+					ID:    "parent_progress_badge",
+					Type:  "badge",
+					Props: godeplugin.NodeProps{Text: truncateUTF8Bytes(fmt.Sprintf("已完成 %d/%d", sibDoneCount, len(iss.Siblings)), 64), Tone: progTone},
+				})
+			}
 			rightChildren = append(rightChildren, godeplugin.Node{
-				ID: "open:" + iss.Parent.Key, Type: "button", Props: godeplugin.NodeProps{Text: pLabel}, Events: []string{"activate"},
+				ID:       "parent_bar",
+				Type:     "row",
+				Props:    godeplugin.NodeProps{Gap: 8},
+				Children: parentRowChildren,
 			})
 		}
 
@@ -1318,13 +1417,17 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 		overviewLabel := "详情"
 		if iss.SubtaskTotal > 0 {
 			overviewLabel = fmt.Sprintf("详情与子任务 (%d/%d)", iss.SubtaskDone, iss.SubtaskTotal)
+		} else if len(iss.Siblings) > 0 {
+			overviewLabel = fmt.Sprintf("详情与子任务 (%d/%d)", sibDoneCount, len(iss.Siblings))
 		} else if !iss.IsSubtask {
 			overviewLabel = "详情与子任务"
 		}
 		commentLabel := fmt.Sprintf("评论 (%d)", len(iss.Comments))
 		worklogLabel := "工时"
-		if iss.Spent != "" {
-			worklogLabel = "工时 (" + iss.Spent + ")"
+		if iss.Remaining != "" {
+			worklogLabel = "工时 (余 " + iss.Remaining + ")"
+		} else if iss.Spent != "" {
+			worklogLabel = "工时 (已记 " + iss.Spent + ")"
 		}
 		activeDetailTab := d.detailTab
 		if activeDetailTab != "overview" && activeDetailTab != "comments" && activeDetailTab != "worklog" {
@@ -1431,7 +1534,7 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 					Type:  "row",
 					Props: godeplugin.NodeProps{Gap: 6},
 					Children: []godeplugin.Node{
-						{ID: "wl_preset_label", Type: "text", Props: godeplugin.NodeProps{Text: "快捷时长：", Tone: "muted"}},
+						{ID: "wl_preset_label", Type: "badge", Props: godeplugin.NodeProps{Text: "快捷时长", Tone: "muted"}},
 						{ID: "wl_preset:30m", Type: "button", Props: godeplugin.NodeProps{Text: "30m"}, Events: []string{"activate"}},
 						{ID: "wl_preset:1h", Type: "button", Props: godeplugin.NodeProps{Text: "1h"}, Events: []string{"activate"}},
 						{ID: "wl_preset:2h", Type: "button", Props: godeplugin.NodeProps{Text: "2h"}, Events: []string{"activate"}},
@@ -1465,24 +1568,52 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 				{ID: "issue_desc_md", Type: "markdown", Props: godeplugin.NodeProps{Markdown: &godeplugin.MarkdownProps{Text: truncateRunes(descText, 12000)}}},
 			}
 			if len(iss.LinkedDocs) > 0 {
-				docBtns := make([]godeplugin.Node, 0, len(iss.LinkedDocs)+1)
-				docBtns = append(docBtns, godeplugin.Node{
-					ID: "linked_docs_label", Type: "badge", Props: godeplugin.NodeProps{Text: "关联 Confluence", Tone: "accent"},
+				descChildren = append(descChildren, godeplugin.Node{
+					ID:    "linked_docs_div",
+					Type:  "divider",
+					Props: godeplugin.NodeProps{Divider: &godeplugin.DividerProps{Direction: "horizontal"}},
 				})
-				for i, doc := range iss.LinkedDocs {
-					if i >= 5 {
-						break
+				visibleLimit := len(iss.LinkedDocs)
+				if !d.showAllDocs && visibleLimit > 2 {
+					visibleLimit = 2
+				}
+				if visibleLimit > 8 {
+					visibleLimit = 8
+				}
+				for i, doc := range iss.LinkedDocs[:visibleLimit] {
+					tagText := "关联 Confluence"
+					tagTone := "muted"
+					if doc.Kind == "design" {
+						tagText = "技术方案"
+						tagTone = "accent"
 					}
-					docBtns = append(docBtns, godeplugin.Node{
-						ID:     "open_doc:" + doc.PageID,
+					descChildren = append(descChildren, godeplugin.Node{
+						ID:    fmt.Sprintf("linked_doc_row_%d", i),
+						Type:  "row",
+						Props: godeplugin.NodeProps{Gap: 8},
+						Children: []godeplugin.Node{
+							{ID: fmt.Sprintf("linked_doc_tag_%d", i), Type: "badge", Props: godeplugin.NodeProps{Text: tagText, Tone: tagTone}},
+							{ID: fmt.Sprintf("linked_doc_title_%d", i), Type: "text", Props: godeplugin.NodeProps{Text: truncateRunes(doc.Title, 90), Grow: 1}},
+							{ID: "open_doc:" + doc.PageID, Type: "button", Props: godeplugin.NodeProps{Text: "打开文档 ↗", Tone: "accent"}, Events: []string{"activate"}},
+						},
+					})
+				}
+				maxDocs := min(len(iss.LinkedDocs), 8)
+				if maxDocs > 2 {
+					toggleText := fmt.Sprintf("展开其余 %d 篇关联文档", maxDocs-2)
+					if len(iss.LinkedDocs) > maxDocs {
+						toggleText = fmt.Sprintf("展开其余 %d 篇关联文档（共 %d 篇）", maxDocs-2, len(iss.LinkedDocs))
+					}
+					if d.showAllDocs {
+						toggleText = "收起关联文档"
+					}
+					descChildren = append(descChildren, godeplugin.Node{
+						ID:     "toggle_all_docs",
 						Type:   "button",
-						Props:  godeplugin.NodeProps{Text: truncateRunes(doc.Title, 44) + " ↗"},
+						Props:  godeplugin.NodeProps{Text: toggleText},
 						Events: []string{"activate"},
 					})
 				}
-				descChildren = append(descChildren, godeplugin.Node{
-					ID: "linked_docs_row", Type: "row", Props: godeplugin.NodeProps{Gap: 6}, Children: docBtns,
-				})
 			}
 			rightChildren = append(rightChildren, godeplugin.Node{
 				ID:       "desc_card",
@@ -1491,7 +1622,8 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 				Children: descChildren,
 			})
 
-			if len(iss.Children) > 0 || !iss.IsSubtask {
+			hasChildrenCard := len(iss.Children) > 0 || !iss.IsSubtask
+			if hasChildrenCard {
 				heading := cmp.Or(iss.ChildrenHeading, "子任务")
 				subCardChildren := make([]godeplugin.Node, 0, 5)
 				if iss.SubtaskTotal > 0 {
@@ -1557,34 +1689,61 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 				})
 			}
 
-			if len(iss.Siblings) > 1 {
-				sibItems := make([]godeplugin.ListItem, 0, len(iss.Siblings))
-				selectedSib := ""
-				for _, sib := range iss.Siblings {
-					sid := "sib:" + sib.Key
-					sibItems = append(sibItems, godeplugin.ListItem{
-						ID:       sid,
-						Title:    truncateRunes(sib.Key+" · "+sib.Summary, 72),
-						Subtitle: truncateRunes(formatIssueMetaLine(sib), 72),
-						Badge:    sib.Status,
-						Tone:     jiraNativeTone(sib.StatusTone),
+			if len(iss.Siblings) > 1 || (!hasChildrenCard && iss.Parent != nil && iss.Parent.Key != "") {
+				sibCardChildren := make([]godeplugin.Node, 0, 5)
+				displaySibs := iss.Siblings
+				if !hasChildrenCard {
+					filteredSibs, totalSibs, openSibs, mineSibs := filterWorkspaceChildren(iss.Siblings, d.childFilter, vm.Me.AccountID)
+					displaySibs = filteredSibs
+					sibCardChildren = append(sibCardChildren, buildChildrenFilterTabs(d.childFilter, totalSibs, openSibs, mineSibs))
+				}
+				if len(displaySibs) == 0 {
+					sibCardChildren = append(sibCardChildren, godeplugin.Node{
+						ID: "siblings_filter_empty", Type: "text", Props: godeplugin.NodeProps{Text: "当前筛选条件下暂无同级子任务。", Tone: "muted"},
 					})
-					if strings.EqualFold(sib.Key, iss.Key) {
-						selectedSib = sid
+				} else {
+					sibItems := make([]godeplugin.ListItem, 0, len(displaySibs))
+					selectedSib := ""
+					for _, sib := range displaySibs {
+						sid := "sib:" + sib.Key
+						sibItems = append(sibItems, godeplugin.ListItem{
+							ID:       sid,
+							Title:    truncateRunes(sib.Key+" · "+sib.Summary, 72),
+							Subtitle: truncateRunes(formatIssueMetaLine(sib), 72),
+							Badge:    sib.Status,
+							Tone:     jiraNativeTone(sib.StatusTone),
+						})
+						if strings.EqualFold(sib.Key, iss.Key) {
+							selectedSib = sid
+						}
 					}
+					sibCardChildren = append(sibCardChildren, godeplugin.Node{
+						ID:     "siblings_list",
+						Type:   "list",
+						Props:  godeplugin.NodeProps{List: &godeplugin.ListProps{Items: sibItems, Selected: selectedSib}},
+						Events: []string{"list.select", "list.activate"},
+					})
+				}
+				if !hasChildrenCard && iss.Parent != nil && iss.Parent.Key != "" {
+					sibCardChildren = append(sibCardChildren,
+						godeplugin.Node{ID: "sub_div", Type: "divider", Props: godeplugin.NodeProps{Divider: &godeplugin.DividerProps{Direction: "horizontal"}}},
+						godeplugin.Node{
+							ID:    "create_child_row",
+							Type:  "row",
+							Props: godeplugin.NodeProps{Gap: 6},
+							Children: []godeplugin.Node{
+								{ID: "new_child_summary", Type: "input", Props: godeplugin.NodeProps{Value: d.newChildSummary, Placeholder: "输入新子任务标题…", Grow: 1}, Events: []string{"change"}},
+								{ID: "new_child_assign_me", Type: "toggle", Props: godeplugin.NodeProps{Label: "指派给我", Value: d.newChildAssignMe}, Events: []string{"change"}},
+								{ID: "create_child_submit", Type: "button", Props: godeplugin.NodeProps{Text: "+ 新建子任务", Disabled: vm.Mutating}, Events: []string{"activate"}},
+							},
+						},
+					)
 				}
 				rightChildren = append(rightChildren, godeplugin.Node{
-					ID:    "siblings_card",
-					Type:  "card",
-					Props: godeplugin.NodeProps{Card: &godeplugin.CardProps{Title: fmt.Sprintf("同级子任务 (%d)", len(iss.Siblings))}},
-					Children: []godeplugin.Node{
-						{
-							ID:     "siblings_list",
-							Type:   "list",
-							Props:  godeplugin.NodeProps{List: &godeplugin.ListProps{Items: sibItems, Selected: selectedSib}},
-							Events: []string{"list.select", "list.activate"},
-						},
-					},
+					ID:       "siblings_card",
+					Type:     "card",
+					Props:    godeplugin.NodeProps{Card: &godeplugin.CardProps{Title: fmt.Sprintf("同级子任务 (%d)", len(iss.Siblings))}},
+					Children: sibCardChildren,
 				})
 			}
 		}
@@ -1871,6 +2030,13 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 		}
 		return s.dispatchHostAction("open_doc", "open_confluence_doc", pageID, pluginRoot+"confluence/"+pageID)
 
+	case req.NodeID == "toggle_all_docs" && req.Type == "activate":
+		s.mu.Lock()
+		s.showAllDocs = !s.showAllDocs
+		s.markViewsDirtyLocked()
+		s.mu.Unlock()
+		return true, nil
+
 	case req.NodeID == "refresh" && req.Type == "activate":
 		s.handleWebMessage(ctx, wsMessage{Op: "refresh"})
 		return true, nil
@@ -2029,6 +2195,9 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 	case req.NodeID == "create_child_submit" && req.Type == "activate":
 		s.mu.Lock()
 		parentKey := s.activeKey
+		if s.activeIssue != nil && s.activeIssue.IsSubtask && len(s.activeIssue.Children) == 0 && s.activeIssue.Parent != nil && s.activeIssue.Parent.Key != "" {
+			parentKey = s.activeIssue.Parent.Key
+		}
 		summary := strings.TrimSpace(s.newChildSummary)
 		assignMe := s.newChildAssignMe
 		s.mu.Unlock()
@@ -2276,6 +2445,8 @@ func (s *jiraWorkspaceSession) handleWebMessage(ctx context.Context, msg wsMessa
 		s.mu.Lock()
 		if s.activeIssue != nil && strings.EqualFold(s.activeIssue.Key, parentKey) {
 			parentIsEpic = s.activeIssue.IsEpic
+		} else if s.activeIssue != nil && s.activeIssue.Parent != nil && strings.EqualFold(s.activeIssue.Parent.Key, parentKey) {
+			parentIsEpic = s.activeIssue.Parent.TypeKind == "epic"
 		}
 		if msg.AssignMe {
 			assigneeID = s.me.AccountID

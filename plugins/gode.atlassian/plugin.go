@@ -26,6 +26,7 @@ type AtlassianPlugin struct {
 	server            *godeplugin.Server
 	hasEvents         bool
 	hasAction         bool
+	hasWidgetsPanel   bool
 	client            *CloudClient
 	authMode          string
 	siteURL           string
@@ -51,10 +52,13 @@ type AtlassianPlugin struct {
 	profiles     map[string]string
 	oauthProfile string
 
-	workspaceMu        sync.Mutex
-	workspaceTarget    string
-	workspaceTargetTab string
-	workspaceSessions  map[string]*jiraWorkspaceSession
+	workspaceMu          sync.Mutex
+	workspaceTarget      string
+	workspaceTargetTab   string
+	workspaceSessions    map[string]*jiraWorkspaceSession
+	workloadTargetPeriod string
+	workloadTargetDate   string
+	workloadSessions     map[string]*workloadPanelSession
 }
 
 const defaultJiraJQL = "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"
@@ -83,6 +87,12 @@ func (p *AtlassianPlugin) actionEnabled() bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.hasAction
+}
+
+func (p *AtlassianPlugin) widgetsPanelEnabled() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.hasWidgetsPanel
 }
 
 func (p *AtlassianPlugin) notifyHost(level, message string) {
@@ -214,9 +224,17 @@ func (p *AtlassianPlugin) Shutdown(ctx context.Context) error {
 		sessions = append(sessions, s)
 	}
 	p.workspaceSessions = nil
+	wlSessions := make([]*workloadPanelSession, 0, len(p.workloadSessions))
+	for _, ws := range p.workloadSessions {
+		wlSessions = append(wlSessions, ws)
+	}
+	p.workloadSessions = nil
 	p.workspaceMu.Unlock()
 	for _, s := range sessions {
 		_ = s.Close(ctx)
+	}
+	for _, ws := range wlSessions {
+		_ = ws.Close(ctx)
 	}
 	return nil
 }
@@ -235,6 +253,11 @@ func (p *AtlassianPlugin) Initialize(_ context.Context, params godeplugin.InitPa
 	}
 	p.hasEvents = slices.Contains(negotiated, godeplugin.CapabilityEvents)
 	p.hasAction = slices.Contains(negotiated, godeplugin.CapabilityAction)
+	p.hasWidgetsPanel = slices.Contains(params.HostCapabilities, godeplugin.CapabilitySurface) &&
+		slices.Contains(params.HostCapabilities, godeplugin.CapabilityPanel) &&
+		slices.Contains(params.HostCapabilities, godeplugin.CapabilityProviders) &&
+		slices.Contains(params.HostCapabilities, godeplugin.CapabilityNative) &&
+		slices.Contains(params.HostCapabilities, godeplugin.CapabilityWidgets)
 	p.mu.Unlock()
 	p.applyConfig(params.Config, params.Secrets)
 	cl, _, _ := p.getClient()
@@ -258,7 +281,7 @@ func (p *AtlassianPlugin) Initialize(_ context.Context, params godeplugin.InitPa
 	}
 	return godeplugin.InitResult{
 		Name:            "Atlassian Cloud (Confluence & Jira)",
-		Version:         "0.4.0",
+		Version:         "0.4.1",
 		ProtocolVersion: godeplugin.ProtocolVersion,
 		Capabilities:    negotiated,
 		StatusText:      status,
@@ -266,8 +289,9 @@ func (p *AtlassianPlugin) Initialize(_ context.Context, params godeplugin.InitPa
 	}, nil
 }
 
-func (p *AtlassianPlugin) ConfigChanged(_ context.Context, params godeplugin.ConfigChangedParams) error {
+func (p *AtlassianPlugin) ConfigChanged(ctx context.Context, params godeplugin.ConfigChangedParams) error {
 	p.applyConfig(params.Config, params.Secrets)
+	p.resetWorkloadSessions(ctx)
 	return nil
 }
 

@@ -563,7 +563,7 @@ func (p *AtlassianPlugin) buildSwitchSitePrompt(ctx context.Context) (godeplugin
 	}, nil
 }
 
-func (p *AtlassianPlugin) submitSwitchSite(_ context.Context, params godeplugin.ActionExecuteParams) (godeplugin.ActionExecuteResult, error) {
+func (p *AtlassianPlugin) submitSwitchSite(ctx context.Context, params godeplugin.ActionExecuteParams) (godeplugin.ActionExecuteResult, error) {
 	raw := strings.TrimSpace(params.FormValues["site"])
 	parts := strings.Split(raw, " | ")
 	if len(parts) < 3 {
@@ -587,6 +587,7 @@ func (p *AtlassianPlugin) submitSwitchSite(_ context.Context, params godeplugin.
 		p.bindSidebarLocked()
 	}
 	p.mu.Unlock()
+	p.resetWorkloadSessions(ctx)
 	p.persistHostState(godeplugin.HostPersistStateParams{
 		Config: map[string]string{
 			"siteURL":      siteURL,

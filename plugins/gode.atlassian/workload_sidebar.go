@@ -30,6 +30,7 @@ func (p *AtlassianPlugin) queryWorkloadView(ctx context.Context, cl *CloudClient
 		}
 		return result, nil
 	}
+	cl.jiraCache.putWorkload(w.Period, w.anchor.Format(time.DateOnly), w, time.Now())
 	result.StatusText = fmt.Sprintf("Jira · %d 个任务 · %d 待补全", len(w.Tasks), len(w.Pending))
 	query := strings.ToLower(strings.TrimSpace(params.Query))
 	result.Items = w.sidebarItems(cl.SiteURL, query, params.ParentID)
@@ -85,16 +86,21 @@ func (w *workload) sidebarItems(siteURL, query, parent string) []godeplugin.View
 	rank := map[string]int{"accent": -1, "ok": 1}
 	sort.SliceStable(items, func(i, j int) bool { return rank[items[i].BadgeTone] < rank[items[j].BadgeTone] })
 	summary := w.summary()
+	anchorDate := w.anchor.Format(time.DateOnly)
 	header := godeplugin.ViewItem{
 		ID: "workload:" + w.Period, Icon: "calendar", Title: summary.plan.Label + " · 查看排期",
 		Subtitle: summary.plan.Value + " / " + summary.capacity.Value, Badge: summary.balance.Label + " " + summary.balance.Value,
 		BadgeTone: summary.balance.Tone, DocumentURI: workloadURI(w.Period, w.anchor),
+		ClickAction: &godeplugin.ActionButton{ID: "open_workload_panel", Label: "打开我的工时与排期", Payload: w.Period + "|" + anchorDate},
 	}
 	count := fmt.Sprintf("今日任务  %d", len(items))
 	if w.Period == "day" {
 		header.Title = count
 	} else {
-		today := godeplugin.ViewItem{ID: "workload:day", Icon: "clock", Title: count, DocumentURI: workloadURI("day", w.anchor), Subtitle: "休息日"}
+		today := godeplugin.ViewItem{
+			ID: "workload:day", Icon: "clock", Title: count, DocumentURI: workloadURI("day", w.anchor), Subtitle: "休息日",
+			ClickAction: &godeplugin.ActionButton{ID: "open_workload_panel", Label: "查看今日排期", Payload: "day|" + anchorDate},
+		}
 		for _, d := range w.Days {
 			if d.Date == w.Today {
 				today.Subtitle = workloadPlanned(d.Planned, d.Incomplete) + " / " + workloadHours(d.Capacity)

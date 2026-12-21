@@ -13,9 +13,11 @@ const (
 	jiraDetailFreshTTL = 30 * time.Second
 	jiraDetailStaleTTL = 5 * time.Minute
 	jiraSummaryTTL     = 10 * time.Minute
+	workloadCacheTTL   = 45 * time.Second
 	maxCachedLists     = 32
 	maxCachedSummaries = 500
 	maxCachedDetails   = 100
+	maxCachedWorkloads = 12
 )
 
 type cacheFreshness int
@@ -41,6 +43,11 @@ type cachedJiraDetail struct {
 	fetchedAt time.Time
 }
 
+type cachedWorkload struct {
+	data      *workload
+	fetchedAt time.Time
+}
+
 // jiraCache provides site-scoped L1/L2/L3 SWR caching shared across the Jira
 // sidebar, Workload views, and Jira Workspace panel sessions.
 type jiraCache struct {
@@ -49,6 +56,7 @@ type jiraCache struct {
 	lists     map[string]cachedJiraList
 	summaries map[string]cachedJiraSummary
 	details   map[string]cachedJiraDetail
+	workloads map[string]cachedWorkload
 }
 
 func (c *jiraCache) getMe() (JiraUser, bool) {
@@ -294,6 +302,71 @@ func (c *jiraCache) putDetail(detail *wsIssueDetail, now time.Time) {
 	}
 }
 
+func workloadCacheKey(period, date string) string {
+	p := strings.ToLower(strings.TrimSpace(period))
+	dStr := strings.TrimSpace(date)
+	if d, err := time.Parse(time.DateOnly, dStr); err == nil {
+		switch p {
+		case "week":
+			daysSinceMonday := (int(d.Weekday()) + 6) % 7
+			dStr = d.AddDate(0, 0, -daysSinceMonday).Format(time.DateOnly)
+		case "month":
+			dStr = time.Date(d.Year(), d.Month(), 1, 0, 0, 0, 0, time.UTC).Format(time.DateOnly)
+		}
+	}
+	return p + "\x00" + dStr
+}
+
+func (c *jiraCache) getWorkload(period, date string, now time.Time) (*workload, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.mu.RLock()
+	entry, ok := c.workloads[workloadCacheKey(period, date)]
+	c.mu.RUnlock()
+	if !ok || entry.data == nil || now.Sub(entry.fetchedAt) > workloadCacheTTL {
+		return nil, false
+	}
+	return entry.data, true
+}
+
+func (c *jiraCache) putWorkload(period, date string, w *workload, now time.Time) {
+	if c == nil || w == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.workloads == nil {
+		c.workloads = make(map[string]cachedWorkload)
+	}
+	c.workloads[workloadCacheKey(period, date)] = cachedWorkload{
+		data:      w,
+		fetchedAt: now,
+	}
+	if len(c.workloads) > maxCachedWorkloads {
+		var oldestKey string
+		var oldestTime time.Time
+		for wk, wv := range c.workloads {
+			if oldestKey == "" || wv.fetchedAt.Before(oldestTime) {
+				oldestKey = wk
+				oldestTime = wv.fetchedAt
+			}
+		}
+		if oldestKey != "" {
+			delete(c.workloads, oldestKey)
+		}
+	}
+}
+
+func (c *jiraCache) invalidateWorkloads() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.workloads)
+	c.mu.Unlock()
+}
+
 func (c *jiraCache) invalidateIssue(keys ...string) {
 	if c == nil {
 		return
@@ -307,8 +380,9 @@ func (c *jiraCache) invalidateIssue(keys ...string) {
 			delete(c.summaries, k)
 		}
 	}
-	// Lists reflect statuses and subtask counts, so drop cached lists on mutations.
+	// Lists and workload schedules reflect statuses, estimates, and subtask counts.
 	clear(c.lists)
+	clear(c.workloads)
 }
 
 func (c *jiraCache) invalidateAll() {
@@ -320,6 +394,7 @@ func (c *jiraCache) invalidateAll() {
 	clear(c.lists)
 	clear(c.details)
 	clear(c.summaries)
+	clear(c.workloads)
 }
 
 func cloneWSIssueDetail(src *wsIssueDetail) *wsIssueDetail {
