@@ -1,7 +1,7 @@
 {
   "id": "gode.canvas",
   "name": "Diagram Canvas",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "banmashushu",
   "description": "用离线画布编辑流程图，可在原生界面调整节点。附项目文件面板、事件记录和操作说明。",
   "category": "productivity",
@@ -24,8 +24,8 @@
       "id": "canvas", "title": "矢量画布", "extensions": [".drawing"],
       "source": "bytes", "access": "edit",
       "renderers": [
-        {"kind": "webview", "entry": "ui/index.html", "resources": ["ui/canvas.css", "ui/canvas.js"]},
-        {"kind": "native", "requires": ["ui.canvas/1"]}
+        {"kind": "native", "requires": ["ui.canvas/1"]},
+        {"kind": "webview", "entry": "ui/index.html", "resources": ["ui/canvas.css", "ui/canvas.js"]}
       ]
     }],
     "panels": [
