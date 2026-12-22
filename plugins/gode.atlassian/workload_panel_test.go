@@ -38,6 +38,7 @@ var modernWidgetsHostCaps = []string{
 	godeplugin.CapabilityWidgets,
 	godeplugin.CapabilityCanvas,
 	godeplugin.CapabilityAction,
+	godeplugin.CapabilityTabsClose,
 }
 
 func TestWorkloadPanelNativeViewAndActions(t *testing.T) {
@@ -907,7 +908,7 @@ func TestJiraSidebarPrototypeAndWorkspaceTopbar(t *testing.T) {
 		t.Fatalf("expected 明天截止 yellow (warn), got %+v", it1.Card)
 	}
 
-	// Open Jira Workspace on YAAS-10 then switch to YAAS-11 -> verify pill tabs, close x, spacer, L3 badge, compact ↗
+	// Open Jira Workspace on YAAS-10 then switch to YAAS-11 -> verify native closable tabs + L3 badge + compact ↗
 	p.setWorkspaceTarget(context.Background(), "YAAS-10")
 	wCap := godeplugin.CapabilityList{godeplugin.CapabilityWidgets}
 	sess, _, err := p.Open(context.Background(), godeplugin.OpenRequest{
@@ -926,7 +927,11 @@ func TestJiraSidebarPrototypeAndWorkspaceTopbar(t *testing.T) {
 	if err := godeplugin.ValidateViewWithCapabilities(vr, []string{godeplugin.CapabilityNative, godeplugin.CapabilityWidgets}); err != nil {
 		t.Fatalf("ValidateView topbar: %v", err)
 	}
-	for _, id := range []string{"tab_open:YAAS-10", "tab_close:YAAS-10", "tab_open:YAAS-11", "tab_close:YAAS-11", "ws_topbar_spacer", "swr_badge", "refresh", "act_open_browser"} {
+	tabsNode := findWidgetNode(vr.Root, "open_tabs")
+	if tabsNode == nil || tabsNode.Type != "tabs" || !tabsNode.Props.Closable || len(tabsNode.Props.Items) != 2 {
+		t.Fatalf("expected native closable open_tabs with 2 items, got %+v", tabsNode)
+	}
+	for _, id := range []string{"open_tabs", "swr_badge", "refresh", "act_open_browser"} {
 		if findWidgetNode(vr.Root, id) == nil {
 			t.Fatalf("missing topbar node %q", id)
 		}
@@ -937,18 +942,23 @@ func TestJiraSidebarPrototypeAndWorkspaceTopbar(t *testing.T) {
 	if br := findWidgetNode(vr.Root, "act_open_browser"); br.Props.Text != "↗" {
 		t.Fatalf("expected compact browser button '↗', got %q", br.Props.Text)
 	}
-	// Close YAAS-11 tab via tab_close:YAAS-11 -> falls back cleanly to YAAS-10!
+	// Close YAAS-11 tab via native tabs.close -> falls back cleanly to YAAS-10 (Closable becomes false)!
+	closePayload, _ := json.Marshal(map[string]string{"id": "YAAS-11"})
 	if _, err := sess.Event(context.Background(), godeplugin.EventRequest{
-		SessionID: "ws-top", ViewID: "main", NodeID: "tab_close:YAAS-11", Type: "activate",
+		SessionID: "ws-top", ViewID: "main", NodeID: "open_tabs", Type: "tabs.close", Payload: closePayload,
 	}); err != nil {
-		t.Fatalf("tab_close: %v", err)
+		t.Fatalf("tabs.close: %v", err)
 	}
 	vrAfter, err := sess.View(context.Background(), godeplugin.ViewRequest{SessionID: "ws-top", ViewID: "main"})
 	if err != nil {
 		t.Fatalf("View after close: %v", err)
 	}
-	if findWidgetNode(vrAfter.Root, "tab_open:YAAS-11") != nil || findWidgetNode(vrAfter.Root, "tab_open:YAAS-10") == nil {
-		t.Fatal("expected YAAS-11 tab closed and YAAS-10 retained")
+	if err := godeplugin.ValidateViewWithCapabilities(vrAfter, []string{godeplugin.CapabilityNative, godeplugin.CapabilityWidgets}); err != nil {
+		t.Fatalf("ValidateView after close: %v", err)
+	}
+	tabsAfter := findWidgetNode(vrAfter.Root, "open_tabs")
+	if tabsAfter == nil || tabsAfter.Props.Closable || len(tabsAfter.Props.Items) != 1 || tabsAfter.Props.Items[0].ID != "YAAS-10" {
+		t.Fatalf("expected YAAS-11 closed and single non-closable YAAS-10 retained, got %+v", tabsAfter)
 	}
 }
 

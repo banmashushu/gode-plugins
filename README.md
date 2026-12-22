@@ -16,7 +16,7 @@ https://raw.githubusercontent.com/banmashushu/gode-plugins/main/index.json
 
 | 插件 | 支持的功能 | 获取方式 |
 | --- | --- | --- |
-| [Atlassian Cloud](plugins/gode.atlassian/README.md) | Jira 原生 `ui.widgets/1` 工作台、Confluence 文档、原生甘特工时排期看板三端联动与 SWR 缓存 | 已上架 · [v0.4.4](https://github.com/banmashushu/gode-plugins/releases/tag/atlassian-v0.4.4) · [注册分片](registry/gode.atlassian.json) |
+| [Atlassian Cloud](plugins/gode.atlassian/README.md) | Jira 原生 `ui.widgets/1` 工作台、Confluence 文档、原生甘特工时排期看板三端联动与 SWR 缓存 | 已上架 · [v0.4.5](https://github.com/banmashushu/gode-plugins/releases/tag/atlassian-v0.4.5) · [注册分片](registry/gode.atlassian.json) |
 | [Spreadsheet](plugins/gode.spreadsheet/README.md) | CSV、TSV 和多工作表 XLSX 的原生网格编辑 | 已上架 · [v0.2.1](https://github.com/banmashushu/gode-plugins/releases/tag/spreadsheet-v0.2.1) · [注册分片](registry/gode.spreadsheet.json) |
 | [Diagram Canvas](plugins/gode.canvas/README.md) | `.drawing` 原生画布、WebView 备选界面和项目面板 | 已上架 · [v0.1.1](https://github.com/banmashushu/gode-plugins/releases/tag/canvas-v0.1.1) · [注册分片](registry/gode.canvas.json) |
 | [Slack](plugins/gode.slack/README.md) | 纯原生 `ui.widgets/1` 聊天工作台、私信排序/隐藏、AI 排查联动与 MCP 工具 | 已上架 · [v0.1.9](https://github.com/banmashushu/gode-plugins/releases/tag/slack-v0.1.9) · [注册分片](registry/gode.slack.json) |

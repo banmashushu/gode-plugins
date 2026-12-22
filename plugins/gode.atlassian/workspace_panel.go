@@ -1222,27 +1222,13 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 	topBarChildren := []godeplugin.Node{
 		{ID: "toggle_sidebar", Type: "button", Props: godeplugin.NodeProps{Text: toggleLabel}, Events: []string{"activate"}},
 	}
-	if len(vm.OpenTabs) > 0 {
-		visibleTabs := vm.OpenTabs
-		if len(visibleTabs) > 5 {
-			// Keep the active tab visible along with the most recent tabs.
-			start := len(visibleTabs) - 5
-			activeIdx := -1
-			for i, tb := range visibleTabs {
-				if strings.EqualFold(tb.Key, vm.ActiveKey) {
-					activeIdx = i
-					break
-				}
-			}
-			if activeIdx >= 0 && activeIdx < start {
-				start = activeIdx
-			}
-			visibleTabs = visibleTabs[start : start+5]
-		}
-		seenTab := make(map[string]bool, len(visibleTabs))
-		for _, tb := range visibleTabs {
+	if len(vm.OpenTabs) > 0 && s.plugin.tabsCloseEnabled() {
+		tabItems := make([]godeplugin.Option, 0, len(vm.OpenTabs))
+		seenTab := make(map[string]bool, len(vm.OpenTabs))
+		selectedTab := ""
+		for _, tb := range vm.OpenTabs {
 			key := strings.ToUpper(strings.TrimSpace(tb.Key))
-			if key == "" || seenTab[key] || !godeplugin.ValidSurfaceID("tab_open:"+key) || !godeplugin.ValidSurfaceID("tab_close:"+key) {
+			if key == "" || seenTab[key] || !godeplugin.ValidSurfaceID(key) {
 				continue
 			}
 			seenTab[key] = true
@@ -1250,31 +1236,87 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 			if tb.Summary != "" {
 				title = truncateRunes(key+" · "+tb.Summary, 24)
 			}
-			tone := ""
+			tabItems = append(tabItems, godeplugin.Option{ID: key, Title: title})
 			if strings.EqualFold(key, vm.ActiveKey) {
-				tone = "accent"
+				selectedTab = key
+			}
+		}
+		if len(tabItems) > 0 {
+			if selectedTab == "" {
+				selectedTab = tabItems[0].ID
+			}
+			closable := len(tabItems) > 1
+			tabEvents := []string{"select"}
+			if closable {
+				tabEvents = append(tabEvents, "tabs.close")
 			}
 			topBarChildren = append(topBarChildren, godeplugin.Node{
-				ID:     "tab_open:" + key,
-				Type:   "button",
-				Props:  godeplugin.NodeProps{Text: title, Tone: tone},
-				Events: []string{"activate"},
+				ID:     "open_tabs",
+				Type:   "tabs",
+				Props:  godeplugin.NodeProps{Selected: selectedTab, Items: tabItems, Closable: closable, Grow: 1},
+				Events: tabEvents,
 			})
+		} else {
+			topBarChildren = append(topBarChildren, godeplugin.Node{
+				ID:    "ws_topbar_spacer",
+				Type:  "text",
+				Props: godeplugin.NodeProps{Text: "", Grow: 1},
+			})
+		}
+	} else {
+		if len(vm.OpenTabs) > 0 {
+			visibleTabs := vm.OpenTabs
+			if len(visibleTabs) > 5 {
+				start := len(visibleTabs) - 5
+				activeIdx := -1
+				for i, tb := range visibleTabs {
+					if strings.EqualFold(tb.Key, vm.ActiveKey) {
+						activeIdx = i
+						break
+					}
+				}
+				if activeIdx >= 0 && activeIdx < start {
+					start = activeIdx
+				}
+				visibleTabs = visibleTabs[start : start+5]
+			}
+			seenTab := make(map[string]bool, len(visibleTabs))
+			for _, tb := range visibleTabs {
+				key := strings.ToUpper(strings.TrimSpace(tb.Key))
+				if key == "" || seenTab[key] || !godeplugin.ValidSurfaceID("tab_open:"+key) {
+					continue
+				}
+				seenTab[key] = true
+				title := key
+				if tb.Summary != "" {
+					title = truncateRunes(key+" · "+tb.Summary, 24)
+				}
+				tone := ""
+				if strings.EqualFold(key, vm.ActiveKey) {
+					tone = "accent"
+				}
+				topBarChildren = append(topBarChildren, godeplugin.Node{
+					ID:     "tab_open:" + key,
+					Type:   "button",
+					Props:  godeplugin.NodeProps{Text: title, Tone: tone},
+					Events: []string{"activate"},
+				})
+			}
 			if len(vm.OpenTabs) > 1 {
 				topBarChildren = append(topBarChildren, godeplugin.Node{
-					ID:     "tab_close:" + key,
+					ID:     "close_active_tab",
 					Type:   "button",
 					Props:  godeplugin.NodeProps{Text: "×", Tone: "muted"},
 					Events: []string{"activate"},
 				})
 			}
 		}
+		topBarChildren = append(topBarChildren, godeplugin.Node{
+			ID:    "ws_topbar_spacer",
+			Type:  "text",
+			Props: godeplugin.NodeProps{Text: "", Grow: 1},
+		})
 	}
-	topBarChildren = append(topBarChildren, godeplugin.Node{
-		ID:    "ws_topbar_spacer",
-		Type:  "text",
-		Props: godeplugin.NodeProps{Text: "", Grow: 1},
-	})
 	if swrBadge := cacheStatusBadge(vm.CacheStatus); swrBadge != nil {
 		topBarChildren = append(topBarChildren, *swrBadge)
 	}
@@ -2201,6 +2243,16 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 					return false, nil
 				}
 				s.handleWebMessage(ctx, wsMessage{Op: "select_issue", Key: key})
+				return true, nil
+			}
+		}
+		return false, nil
+
+	case req.NodeID == "open_tabs" && req.Type == "tabs.close":
+		if json.Unmarshal(req.Payload, &idVal) == nil {
+			key := strings.ToUpper(strings.TrimSpace(idVal.ID))
+			if jiraKeyExactRe.MatchString(key) {
+				s.handleWebMessage(ctx, wsMessage{Op: "close_tab", Key: key})
 				return true, nil
 			}
 		}
