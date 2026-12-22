@@ -20,6 +20,7 @@ type workloadPanelSession struct {
 	plugin     *AtlassianPlugin
 	id         string
 	hasWidgets bool
+	hasCanvas  bool
 	openedAt   time.Time
 
 	mu            sync.Mutex
@@ -30,6 +31,7 @@ type workloadPanelSession struct {
 	stateSeq      uint64
 	renderedSeq   uint64
 	loadSeq       uint64
+	sceneVersion  uint64
 	loading       bool
 	loadingLabel  string
 	retryTimer    *time.Timer
@@ -37,6 +39,7 @@ type workloadPanelSession struct {
 	viewDirty     map[string]bool
 	period        string // "day" | "week" | "month"
 	anchorDate    string // YYYY-MM-DD
+	viewMode      string // "gantt" | "cards"
 	data          *workload
 	errMsg        string
 	notice        string
@@ -101,6 +104,7 @@ func (p *AtlassianPlugin) resetWorkloadSessions(ctx context.Context) {
 		cancel := s.loadCancel
 		s.loadCancel = nil
 		s.data = nil
+		s.sceneVersion++
 		s.errMsg = ""
 		s.notice = ""
 		s.markViewsDirtyLocked()
@@ -113,9 +117,15 @@ func (p *AtlassianPlugin) resetWorkloadSessions(ctx context.Context) {
 }
 
 func (p *AtlassianPlugin) openWorkloadPanel(ctx context.Context, req godeplugin.OpenRequest) (godeplugin.Session, godeplugin.State, error) {
-	hasWidgets := slices.Contains(req.EffectiveRenderCapabilities(), godeplugin.CapabilityWidgets)
+	caps := req.EffectiveRenderCapabilities()
+	hasWidgets := slices.Contains(caps, godeplugin.CapabilityWidgets)
 	if !hasWidgets {
 		return nil, godeplugin.State{}, &godeplugin.RPCError{Code: godeplugin.CodeUnsupported, Message: "当前宿主不支持原生工时与排期看板（需要 ui.widgets/1）"}
+	}
+	hasCanvas := slices.Contains(caps, godeplugin.CapabilityCanvas)
+	initialMode := "cards"
+	if hasCanvas {
+		initialMode = "gantt"
 	}
 	p.workspaceMu.Lock()
 	period, date := normalizeWorkloadTarget(p.workloadTargetPeriod, p.workloadTargetDate)
@@ -126,13 +136,16 @@ func (p *AtlassianPlugin) openWorkloadPanel(ctx context.Context, req godeplugin.
 		plugin:        p,
 		id:            req.SessionID,
 		hasWidgets:    hasWidgets,
+		hasCanvas:     hasCanvas,
 		openedAt:      time.Now(),
 		sessionCtx:    sessCtx,
 		sessionCancel: sessCancel,
+		sceneVersion:  1,
 		viewVersions:  map[string]uint64{},
 		viewDirty:     map[string]bool{},
 		period:        period,
 		anchorDate:    date,
+		viewMode:      initialMode,
 	}
 
 	needFetch := true
@@ -271,6 +284,7 @@ func (s *workloadPanelSession) reloadWorkload(ctx context.Context, force, notify
 		prevCancel := s.loadCancel
 		s.loadCancel = nil
 		s.data = nil
+		s.sceneVersion++
 		s.errMsg = "请先在左侧 Atlassian 侧边栏或插件设置中完成登录"
 		s.loading = false
 		s.loadingLabel = ""
@@ -297,6 +311,7 @@ func (s *workloadPanelSession) reloadWorkload(ctx context.Context, force, notify
 			prevCancel := s.loadCancel
 			s.loadCancel = nil
 			s.data = cached
+			s.sceneVersion++
 			s.loading = false
 			s.loadingLabel = ""
 			s.errMsg = ""
@@ -317,6 +332,7 @@ func (s *workloadPanelSession) reloadWorkload(ctx context.Context, force, notify
 	s.loadCancel = nil
 	if !workloadMatchesTarget(s.data, period, anchor) {
 		s.data = nil
+		s.sceneVersion++
 	}
 	s.loading = true
 	s.loadingLabel = "正在加载排期与工时…"
@@ -352,6 +368,7 @@ func (s *workloadPanelSession) reloadWorkload(ctx context.Context, force, notify
 			s.errMsg = err.Error()
 		} else {
 			s.data = w
+			s.sceneVersion++
 			s.errMsg = ""
 			cl.jiraCache.putWorkload(period, anchor, w, time.Now())
 		}
@@ -375,6 +392,24 @@ func (s *workloadPanelSession) reloadWorkload(ctx context.Context, force, notify
 	}()
 }
 
+func (s *workloadPanelSession) Canvas(ctx context.Context, req godeplugin.CanvasRequest) (godeplugin.CanvasScene, error) {
+	if ctx.Err() != nil {
+		return godeplugin.CanvasScene{}, ctx.Err()
+	}
+	if !s.hasCanvas || req.NodeID != ganttCanvasID {
+		return godeplugin.CanvasScene{}, &godeplugin.RPCError{Code: godeplugin.CodeUnsupported, Message: "不支持的画布节点"}
+	}
+	s.mu.Lock()
+	period := s.period
+	anchor := s.anchorDate
+	w := s.data
+	s.mu.Unlock()
+	if !workloadMatchesTarget(w, period, anchor) {
+		w = nil
+	}
+	return buildWorkloadGanttScene(w, req), nil
+}
+
 func (s *workloadPanelSession) View(ctx context.Context, req godeplugin.ViewRequest) (godeplugin.ViewResult, error) {
 	if ctx.Err() != nil {
 		return godeplugin.ViewResult{}, ctx.Err()
@@ -386,6 +421,11 @@ func (s *workloadPanelSession) View(ctx context.Context, req godeplugin.ViewRequ
 	snapSeq := s.stateSeq
 	period := s.period
 	anchor := s.anchorDate
+	viewMode := s.viewMode
+	sceneVer := s.sceneVersion
+	if sceneVer == 0 {
+		sceneVer = 1
+	}
 	w := s.data
 	loading := s.loading
 	loadingLabel := s.loadingLabel
@@ -411,14 +451,14 @@ func (s *workloadPanelSession) View(ctx context.Context, req godeplugin.ViewRequ
 	}
 	s.mu.Unlock()
 
-	root := s.renderView(configured, period, anchor, w, loading, loadingLabel, errMsg, notice)
+	root := s.renderView(configured, period, anchor, viewMode, sceneVer, w, loading, loadingLabel, errMsg, notice)
 	return godeplugin.ViewResult{
 		ViewVersion: ver,
 		Root:        root,
 	}, nil
 }
 
-func (s *workloadPanelSession) renderView(configured bool, period, anchor string, w *workload, loading bool, loadingLabel, errMsg, notice string) *godeplugin.Node {
+func (s *workloadPanelSession) renderView(configured bool, period, anchor, viewMode string, sceneVer uint64, w *workload, loading bool, loadingLabel, errMsg, notice string) *godeplugin.Node {
 	if !configured {
 		return &godeplugin.Node{
 			ID:    "wl_root",
@@ -573,44 +613,117 @@ func (s *workloadPanelSession) renderView(configured bool, period, anchor string
 		},
 	})
 
-	// 2. Daily Workload Distribution Card (grouped by calendar week for month view)
-	dayCardChildren := make([]godeplugin.Node, 0, 6)
-	if len(w.Days) == 0 {
-		dayCardChildren = append(dayCardChildren, godeplugin.Node{
-			ID: "wl_no_days", Type: "text", Props: godeplugin.NodeProps{Text: "当前周期没有工作日。", Tone: "muted"},
+	// 2. Plan A View Switcher (甘特排期图 default when ui.canvas/1 is available / 每日负荷卡片)
+	effectiveMode := viewMode
+	if !s.hasCanvas || (effectiveMode != "gantt" && effectiveMode != "cards") {
+		if s.hasCanvas {
+			effectiveMode = "gantt"
+		} else {
+			effectiveMode = "cards"
+		}
+	}
+	if s.hasCanvas {
+		children = append(children, godeplugin.Node{
+			ID:   "wl_view_mode",
+			Type: "tabs",
+			Props: godeplugin.NodeProps{
+				Selected: effectiveMode,
+				Items: []godeplugin.Option{
+					{ID: "gantt", Title: "甘特排期图"},
+					{ID: "cards", Title: "每日负荷卡片"},
+				},
+			},
+			Events: []string{"select"},
+		})
+	}
+
+	if effectiveMode == "gantt" {
+		worldW, worldH := ganttWorldSize(w)
+		children = append(children, godeplugin.Node{
+			ID:   "wl_gantt_card",
+			Type: "card",
+			Props: godeplugin.NodeProps{Card: &godeplugin.CardProps{
+				Title:    "任务排期甘特图",
+				Subtitle: "点击顶部日期（周一/周二…）下钻当日排期，点击任意甘特任务条跳转 Jira 工作台（月视图支持拖拽平移）",
+			}},
+			Children: []godeplugin.Node{
+				{
+					ID:   ganttCanvasID,
+					Type: "canvas",
+					Props: godeplugin.NodeProps{
+						Canvas: &godeplugin.CanvasProps{
+							Label:        "任务排期甘特图",
+							WorldWidth:   worldW,
+							WorldHeight:  worldH,
+							MinZoom:      0.5,
+							MaxZoom:      2.0,
+							GridStyle:    "none",
+							PanZoom:      true,
+							Interactive:  true,
+							SceneVersion: sceneVer,
+						},
+					},
+					Events: []string{"canvas.click", "canvas.dblclick"},
+				},
+				{
+					ID:    "wl_gantt_legend",
+					Type:  "row",
+					Props: godeplugin.NodeProps{Gap: 8},
+					Children: []godeplugin.Node{
+						{ID: "wl_leg_todo", Type: "badge", Props: godeplugin.NodeProps{Text: "○ 未开始", Tone: "muted"}},
+						{ID: "wl_leg_prog", Type: "badge", Props: godeplugin.NodeProps{Text: "● 进行中", Tone: "accent"}},
+						{ID: "wl_leg_done", Type: "badge", Props: godeplugin.NodeProps{Text: "✔ 已完成", Tone: "success"}},
+					},
+				},
+			},
 		})
 	} else {
-		tasksByDay := mapTasksToDays(w)
-		dayGroups := groupWorkloadDaysByWeek(w.Days)
-		dayIndex := 0
-		for rowIdx, group := range dayGroups {
-			rowCards := make([]godeplugin.Node, 0, len(group))
-			for _, d := range group {
-				i := dayIndex
-				dayIndex++
-				ratio := 0.0
-				if d.Capacity > 0 {
-					ratio = math.Min(1.0, d.Planned/d.Capacity)
-				}
-				dayTitle := formatWorkloadDayLabel(d.Date, d.Date == w.Today)
-				dayProgLabel := fmt.Sprintf("%s / %s", workloadPlanned(d.Planned, d.Incomplete), workloadHours(d.Capacity))
-				dayTone := ""
-				daySub := "休息日"
-				if d.Capacity > 0 {
-					if excess := workloadExcess(d); excess > 0 {
-						dayTone = "error"
-						daySub = "超载 +" + workloadPlanned(excess, d.Incomplete)
-					} else if rem := d.Capacity - d.Planned; rem > 0.01 {
-						daySub = "余 " + workloadBalance(rem, d.Incomplete)
-					} else {
-						daySub = "已排满"
+		// Daily Workload Distribution Cards (clickable day drill-down + clickable task buttons)
+		dayCardChildren := make([]godeplugin.Node, 0, 6)
+		if len(w.Days) == 0 {
+			dayCardChildren = append(dayCardChildren, godeplugin.Node{
+				ID: "wl_no_days", Type: "text", Props: godeplugin.NodeProps{Text: "当前周期没有工作日。", Tone: "muted"},
+			})
+		} else {
+			tasksByDay := mapTasksToDays(w)
+			dayGroups := groupWorkloadDaysByWeek(w.Days)
+			dayIndex := 0
+			for rowIdx, group := range dayGroups {
+				rowCards := make([]godeplugin.Node, 0, len(group))
+				for _, d := range group {
+					i := dayIndex
+					dayIndex++
+					ratio := 0.0
+					if d.Capacity > 0 {
+						ratio = math.Min(1.0, d.Planned/d.Capacity)
 					}
-				}
-				if dayTone == "" && d.Date == w.Today {
-					dayTone = "accent"
-				}
-				colChildren := []godeplugin.Node{
-					{
+					dayTitle := formatWorkloadDayLabel(d.Date, d.Date == w.Today)
+					dayProgLabel := fmt.Sprintf("%s / %s", workloadPlanned(d.Planned, d.Incomplete), workloadHours(d.Capacity))
+					dayTone := ""
+					daySub := "休息日"
+					if d.Capacity > 0 {
+						if excess := workloadExcess(d); excess > 0 {
+							dayTone = "error"
+							daySub = "超载 +" + workloadPlanned(excess, d.Incomplete)
+						} else if rem := d.Capacity - d.Planned; rem > 0.01 {
+							daySub = "余 " + workloadBalance(rem, d.Incomplete)
+						} else {
+							daySub = "已排满"
+						}
+					}
+					if dayTone == "" && d.Date == w.Today {
+						dayTone = "accent"
+					}
+					colChildren := make([]godeplugin.Node, 0, 10)
+					if period != "day" && godeplugin.ValidSurfaceID("wl_day_drill:"+d.Date) {
+						colChildren = append(colChildren, godeplugin.Node{
+							ID:     "wl_day_drill:" + d.Date,
+							Type:   "button",
+							Props:  godeplugin.NodeProps{Text: "查看当日排期 →", Tone: dayTone},
+							Events: []string{"activate"},
+						})
+					}
+					colChildren = append(colChildren, godeplugin.Node{
 						ID:   fmt.Sprintf("wl_day_prog_%d", i),
 						Type: "progress",
 						Props: godeplugin.NodeProps{
@@ -619,72 +732,83 @@ func (s *workloadPanelSession) renderView(configured bool, period, anchor string
 								Label: dayProgLabel,
 							},
 						},
-					},
-				}
-				if excess := workloadExcess(d); excess > 0 {
-					colChildren = append(colChildren, godeplugin.Node{
-						ID:    fmt.Sprintf("wl_day_over_%d", i),
-						Type:  "badge",
-						Props: godeplugin.NodeProps{Text: truncateUTF8Bytes("超出 "+workloadPlanned(excess, d.Incomplete), 64), Tone: "error"},
 					})
-				} else if d.Date == w.Today {
-					colChildren = append(colChildren, godeplugin.Node{
-						ID:    fmt.Sprintf("wl_day_today_%d", i),
-						Type:  "badge",
-						Props: godeplugin.NodeProps{Text: "今天", Tone: "accent"},
-					})
-				}
-				dayItems := tasksByDay[d.Date]
-				if len(dayItems) == 0 {
-					idleText := "休息日 / 无排期"
-					if d.Capacity > 0 {
-						idleText = fmt.Sprintf("空闲缓冲 %s", workloadHours(d.Capacity))
-					}
-					colChildren = append(colChildren, godeplugin.Node{
-						ID:    fmt.Sprintf("wl_day_idle_%d", i),
-						Type:  "text",
-						Props: godeplugin.NodeProps{Text: idleText, Tone: "muted"},
-					})
-				} else {
-					limit := min(len(dayItems), 5)
-					for j := 0; j < limit; j++ {
+					if excess := workloadExcess(d); excess > 0 {
 						colChildren = append(colChildren, godeplugin.Node{
-							ID:    fmt.Sprintf("wl_day_%d_it_%d", i, j),
-							Type:  "text",
-							Props: godeplugin.NodeProps{Text: "• " + truncateRunes(dayItems[j], 34), Tone: "muted"},
+							ID:    fmt.Sprintf("wl_day_over_%d", i),
+							Type:  "badge",
+							Props: godeplugin.NodeProps{Text: truncateUTF8Bytes("超出 "+workloadPlanned(excess, d.Incomplete), 64), Tone: "error"},
+						})
+					} else if d.Date == w.Today {
+						colChildren = append(colChildren, godeplugin.Node{
+							ID:    fmt.Sprintf("wl_day_today_%d", i),
+							Type:  "badge",
+							Props: godeplugin.NodeProps{Text: "今天", Tone: "accent"},
 						})
 					}
-					if len(dayItems) > limit {
+					dayItems := tasksByDay[d.Date]
+					if len(dayItems) == 0 {
+						idleText := "休息日 / 无排期"
+						if d.Capacity > 0 {
+							idleText = fmt.Sprintf("空闲缓冲 %s", workloadHours(d.Capacity))
+						}
 						colChildren = append(colChildren, godeplugin.Node{
-							ID:    fmt.Sprintf("wl_day_%d_more", i),
+							ID:    fmt.Sprintf("wl_day_idle_%d", i),
 							Type:  "text",
-							Props: godeplugin.NodeProps{Text: fmt.Sprintf("…另有 %d 项", len(dayItems)-limit), Tone: "muted"},
+							Props: godeplugin.NodeProps{Text: idleText, Tone: "muted"},
 						})
+					} else {
+						limit := min(len(dayItems), 5)
+						for j := 0; j < limit; j++ {
+							it := dayItems[j]
+							btnID := fmt.Sprintf("wl_day_open:%d:%s", i, it.Key)
+							if godeplugin.ValidSurfaceID(btnID) {
+								colChildren = append(colChildren, godeplugin.Node{
+									ID:     btnID,
+									Type:   "button",
+									Props:  godeplugin.NodeProps{Text: truncateRunes(it.Label, 34), Tone: jiraNativeTone(it.Tone)},
+									Events: []string{"activate"},
+								})
+							} else {
+								colChildren = append(colChildren, godeplugin.Node{
+									ID:    fmt.Sprintf("wl_day_%d_it_%d", i, j),
+									Type:  "text",
+									Props: godeplugin.NodeProps{Text: "• " + truncateRunes(it.Label, 34), Tone: "muted"},
+								})
+							}
+						}
+						if len(dayItems) > limit {
+							colChildren = append(colChildren, godeplugin.Node{
+								ID:    fmt.Sprintf("wl_day_%d_more", i),
+								Type:  "text",
+								Props: godeplugin.NodeProps{Text: fmt.Sprintf("…另有 %d 项", len(dayItems)-limit), Tone: "muted"},
+							})
+						}
 					}
+					rowCards = append(rowCards, godeplugin.Node{
+						ID:       fmt.Sprintf("wl_day_card_%d", i),
+						Type:     "card",
+						Props:    godeplugin.NodeProps{Grow: 1, Tone: dayTone, Card: &godeplugin.CardProps{Title: truncateUTF8Bytes(dayTitle, 512), Subtitle: truncateUTF8Bytes(daySub, 512)}},
+						Children: colChildren,
+					})
 				}
-				rowCards = append(rowCards, godeplugin.Node{
-					ID:       fmt.Sprintf("wl_day_card_%d", i),
-					Type:     "card",
-					Props:    godeplugin.NodeProps{Grow: 1, Tone: dayTone, Card: &godeplugin.CardProps{Title: truncateUTF8Bytes(dayTitle, 512), Subtitle: truncateUTF8Bytes(daySub, 512)}},
-					Children: colChildren,
+				dayCardChildren = append(dayCardChildren, godeplugin.Node{
+					ID:       fmt.Sprintf("wl_days_row_%d", rowIdx),
+					Type:     "row",
+					Props:    godeplugin.NodeProps{Gap: 8},
+					Children: rowCards,
 				})
 			}
-			dayCardChildren = append(dayCardChildren, godeplugin.Node{
-				ID:       fmt.Sprintf("wl_days_row_%d", rowIdx),
-				Type:     "row",
-				Props:    godeplugin.NodeProps{Gap: 8},
-				Children: rowCards,
-			})
 		}
+		children = append(children, godeplugin.Node{
+			ID:       "wl_days_card",
+			Type:     "card",
+			Props:    godeplugin.NodeProps{Card: &godeplugin.CardProps{Title: "每日排期负荷分布", Subtitle: "点击「查看当日排期 →」下钻单日，点击任意任务直接跳转 Jira 工作台"}},
+			Children: dayCardChildren,
+		})
 	}
-	children = append(children, godeplugin.Node{
-		ID:       "wl_days_card",
-		Type:     "card",
-		Props:    godeplugin.NodeProps{Card: &godeplugin.CardProps{Title: "每日排期负荷分布", Subtitle: "点击下方排期任务明细可直接跳到 Jira 工作台登记工时"}},
-		Children: dayCardChildren,
-	})
 
-	// 3. Scheduled Tasks Detail Card (with "+ 记工时" quick button on every row!)
+	// 3. Scheduled Tasks Detail Card (clickable key -> detail, "+ 记工时" -> worklog tab)
 	taskRows := make([]godeplugin.Node, 0, len(w.Tasks)+2)
 	if len(w.Tasks) == 0 {
 		taskRows = append(taskRows, godeplugin.Node{
@@ -696,7 +820,7 @@ func (s *workloadPanelSession) renderView(configured bool, period, anchor string
 		hiddenTasks := 0
 		for _, task := range w.Tasks {
 			key := strings.ToUpper(strings.TrimSpace(task.ID))
-			if key == "" || seenTask[key] || !godeplugin.ValidSurfaceID("wl_log:"+key) {
+			if key == "" || seenTask[key] || !godeplugin.ValidSurfaceID("wl_log:"+key) || !godeplugin.ValidSurfaceID("wl_open:"+key) {
 				continue
 			}
 			seenTask[key] = true
@@ -713,7 +837,7 @@ func (s *workloadPanelSession) renderView(configured bool, period, anchor string
 				line = truncateRunes(task.Title, 52) + " · " + dateSpan
 			}
 			rowChildren := []godeplugin.Node{
-				{ID: fmt.Sprintf("wl_tk_key_%d", shown), Type: "badge", Props: godeplugin.NodeProps{Text: truncateUTF8Bytes(key, 64), Tone: "accent"}},
+				{ID: "wl_open:" + key, Type: "button", Props: godeplugin.NodeProps{Text: truncateUTF8Bytes(key, 64), Tone: "accent"}, Events: []string{"activate"}},
 				{ID: fmt.Sprintf("wl_tk_title_%d", shown), Type: "text", Props: godeplugin.NodeProps{Text: truncateRunes(line, 96), Grow: 1}},
 			}
 			if st := strings.TrimSpace(task.Status); st != "" {
@@ -753,7 +877,7 @@ func (s *workloadPanelSession) renderView(configured bool, period, anchor string
 	children = append(children, godeplugin.Node{
 		ID:       "wl_tasks_card",
 		Type:     "card",
-		Props:    godeplugin.NodeProps{Card: &godeplugin.CardProps{Title: fmt.Sprintf("排期任务明细 (%d)", len(w.Tasks)), Subtitle: "点击「+ 记工时」直接跳到 Jira 工作台 · 工时 Tab"}},
+		Props:    godeplugin.NodeProps{Card: &godeplugin.CardProps{Title: fmt.Sprintf("排期任务明细 (%d)", len(w.Tasks)), Subtitle: "点击左侧工单号查看详情，点击「+ 记工时」直达工时 Tab"}},
 		Children: taskRows,
 	})
 
@@ -765,7 +889,7 @@ func (s *workloadPanelSession) renderView(configured bool, period, anchor string
 		hiddenPend := 0
 		for _, item := range w.Pending {
 			key := strings.ToUpper(strings.TrimSpace(item.ID))
-			if key == "" || seenPend[key] || !godeplugin.ValidSurfaceID("wl_fix:"+key) {
+			if key == "" || seenPend[key] || !godeplugin.ValidSurfaceID("wl_fix:"+key) || !godeplugin.ValidSurfaceID("wl_open_pd:"+key) {
 				continue
 			}
 			seenPend[key] = true
@@ -782,7 +906,7 @@ func (s *workloadPanelSession) renderView(configured bool, period, anchor string
 				Type:  "row",
 				Props: godeplugin.NodeProps{Gap: 6},
 				Children: []godeplugin.Node{
-					{ID: fmt.Sprintf("wl_pd_key_%d", shown), Type: "badge", Props: godeplugin.NodeProps{Text: truncateUTF8Bytes(key, 64), Tone: "warning"}},
+					{ID: "wl_open_pd:" + key, Type: "button", Props: godeplugin.NodeProps{Text: truncateUTF8Bytes(key, 64), Tone: "warning"}, Events: []string{"activate"}},
 					{ID: fmt.Sprintf("wl_pd_title_%d", shown), Type: "text", Props: godeplugin.NodeProps{Text: truncateRunes(desc, 96), Grow: 1}},
 					{ID: "wl_fix:" + key, Type: "button", Props: godeplugin.NodeProps{Text: "去工作台补全 →"}, Events: []string{"activate"}},
 				},
@@ -840,6 +964,45 @@ func (s *workloadPanelSession) Event(ctx context.Context, req godeplugin.EventRe
 		s.reloadWorkload(ctx, false, false)
 	}
 
+	openWorkspaceIssue := func(key, tab string) {
+		key = strings.ToUpper(strings.TrimSpace(key))
+		if !jiraKeyExactRe.MatchString(key) {
+			return
+		}
+		if s.plugin.actionEnabled() {
+			payload := key
+			if tab != "" {
+				payload = key + "|" + tab
+			}
+			effects = []godeplugin.Effect{{
+				ID:          "wl_open_issue",
+				Type:        "plugin.action",
+				ActionID:    "open_workspace",
+				Payload:     payload,
+				DocumentURI: pluginRoot + "jira/" + key,
+			}}
+		} else {
+			s.mu.Lock()
+			s.notice = "请升级 Gode 至 v0.7.30+ 以一键跳转到 Jira 工作台（当前可在左侧栏点击 " + key + "）"
+			s.markViewsDirtyLocked()
+			s.mu.Unlock()
+			needsRefresh = true
+		}
+	}
+
+	drillToDay := func(dateStr string) {
+		if _, err := time.Parse(time.DateOnly, dateStr); err != nil {
+			return
+		}
+		s.mu.Lock()
+		s.period = "day"
+		s.anchorDate = dateStr
+		s.notice = ""
+		s.mu.Unlock()
+		s.reloadWorkload(ctx, false, false)
+		needsRefresh = true
+	}
+
 	switch {
 	case req.NodeID == "wl_period" && req.Type == "select":
 		if json.Unmarshal(req.Payload, &idVal) == nil && (idVal.ID == "day" || idVal.ID == "week" || idVal.ID == "month") {
@@ -853,6 +1016,51 @@ func (s *workloadPanelSession) Event(ctx context.Context, req godeplugin.EventRe
 				needsRefresh = true
 			}
 		}
+
+	case req.NodeID == "wl_view_mode" && req.Type == "select":
+		if json.Unmarshal(req.Payload, &idVal) == nil && (idVal.ID == "gantt" || idVal.ID == "cards") {
+			if idVal.ID == "gantt" && !s.hasCanvas {
+				break
+			}
+			s.mu.Lock()
+			changed := s.viewMode != idVal.ID
+			s.viewMode = idVal.ID
+			if changed {
+				s.markViewsDirtyLocked()
+			}
+			s.mu.Unlock()
+			if changed {
+				needsRefresh = true
+			}
+		}
+
+	case req.NodeID == ganttCanvasID && (req.Type == "canvas.click" || req.Type == "canvas.dblclick"):
+		var click godeplugin.CanvasClickPayload
+		if json.Unmarshal(req.Payload, &click) == nil && click.HitID != "" {
+			if dateStr, ok := strings.CutPrefix(click.HitID, "day:"); ok {
+				drillToDay(dateStr)
+			} else if key, ok := strings.CutPrefix(click.HitID, "task:"); ok {
+				openWorkspaceIssue(key, "")
+			}
+		}
+
+	case strings.HasPrefix(req.NodeID, "wl_day_drill:") && req.Type == "activate":
+		if dateStr, ok := strings.CutPrefix(req.NodeID, "wl_day_drill:"); ok {
+			drillToDay(dateStr)
+		}
+
+	case strings.HasPrefix(req.NodeID, "wl_day_open:") && req.Type == "activate":
+		parts := strings.Split(req.NodeID, ":")
+		if len(parts) == 3 {
+			openWorkspaceIssue(parts[2], "")
+		}
+
+	case (strings.HasPrefix(req.NodeID, "wl_open:") || strings.HasPrefix(req.NodeID, "wl_open_pd:")) && req.Type == "activate":
+		rawKey, ok := strings.CutPrefix(req.NodeID, "wl_open:")
+		if !ok {
+			rawKey, _ = strings.CutPrefix(req.NodeID, "wl_open_pd:")
+		}
+		openWorkspaceIssue(rawKey, "")
 
 	case req.NodeID == "wl_prev" && req.Type == "activate":
 		shiftAnchor(-1)
@@ -896,24 +1104,7 @@ func (s *workloadPanelSession) Event(ctx context.Context, req godeplugin.EventRe
 		if !ok {
 			rawKey, _ = strings.CutPrefix(req.NodeID, "wl_fix:")
 		}
-		key := strings.ToUpper(strings.TrimSpace(rawKey))
-		if jiraKeyExactRe.MatchString(key) {
-			if s.plugin.actionEnabled() {
-				effects = []godeplugin.Effect{{
-					ID:          "wl_open_issue",
-					Type:        "plugin.action",
-					ActionID:    "open_workspace",
-					Payload:     key + "|worklog",
-					DocumentURI: pluginRoot + "jira/" + key,
-				}}
-			} else {
-				s.mu.Lock()
-				s.notice = "请升级 Gode 至 v0.7.30+ 以一键跳转到 Jira 工作台（当前可在左侧栏点击 " + key + "）"
-				s.markViewsDirtyLocked()
-				s.mu.Unlock()
-				needsRefresh = true
-			}
-		}
+		openWorkspaceIssue(rawKey, "worklog")
 	}
 
 	var effList *godeplugin.EffectList
@@ -1023,9 +1214,19 @@ func formatWorkloadDayLabel(dateStr string, isToday bool) string {
 	return lbl
 }
 
-func mapTasksToDays(w *workload) map[string][]string {
-	out := make(map[string][]string, len(w.Days))
+type wlDayTaskItem struct {
+	Key   string
+	Label string
+	Tone  string
+}
+
+func mapTasksToDays(w *workload) map[string][]wlDayTaskItem {
+	out := make(map[string][]wlDayTaskItem, len(w.Days))
 	for _, task := range w.Tasks {
+		key := strings.ToUpper(strings.TrimSpace(task.ID))
+		if key == "" {
+			continue
+		}
 		activeDays := 0
 		for _, d := range w.Days {
 			if d.Capacity > 0 && d.Date >= task.StartDate && d.Date <= task.EndDate {
@@ -1036,10 +1237,14 @@ func mapTasksToDays(w *workload) map[string][]string {
 			continue
 		}
 		perDay := task.Hours / float64(activeDays)
-		label := fmt.Sprintf("%s (%s)", task.ID, workloadPlanned(perDay, task.Incomplete))
+		item := wlDayTaskItem{
+			Key:   key,
+			Label: fmt.Sprintf("%s (%s)", key, workloadPlanned(perDay, task.Incomplete)),
+			Tone:  task.Tone,
+		}
 		for _, d := range w.Days {
 			if d.Capacity > 0 && d.Date >= task.StartDate && d.Date <= task.EndDate {
-				out[d.Date] = append(out[d.Date], label)
+				out[d.Date] = append(out[d.Date], item)
 			}
 		}
 	}

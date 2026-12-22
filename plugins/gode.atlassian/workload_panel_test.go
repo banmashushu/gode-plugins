@@ -239,14 +239,14 @@ func TestWorkloadPanelCacheReuseAndBackwardsCompat(t *testing.T) {
 	if err != nil || len(sbRes.Items) < 2 {
 		t.Fatalf("QueryView workload: err=%v items=%d", err, len(sbRes.Items))
 	}
-	if sbRes.Items[0].ClickAction == nil || sbRes.Items[0].ClickAction.ID != "open_workload_panel" {
-		t.Fatalf("expected header ClickAction open_workload_panel, got %+v", sbRes.Items[0].ClickAction)
+	if sbRes.Items[0].ClickAction == nil || sbRes.Items[0].ClickAction.ID != "open_workload_panel" || sbRes.Items[0].Card == nil {
+		t.Fatalf("expected header ViewCard ClickAction open_workload_panel, got %+v", sbRes.Items[0])
 	}
 	if !strings.HasPrefix(sbRes.Items[0].DocumentURI, pluginRoot+"workload/week/") {
 		t.Fatalf("expected header fallback DocumentURI preserved, got %q", sbRes.Items[0].DocumentURI)
 	}
-	if sbRes.Items[1].ClickAction == nil || sbRes.Items[1].ClickAction.ID != "open_workload_panel" || !strings.HasPrefix(sbRes.Items[1].ClickAction.Payload, "day|") {
-		t.Fatalf("expected today ClickAction open_workload_panel day|..., got %+v", sbRes.Items[1].ClickAction)
+	if sbRes.Items[1].Section == nil || sbRes.Items[1].Title != "今日排期任务" {
+		t.Fatalf("expected today tasks section, got %+v", sbRes.Items[1])
 	}
 	if searchCalls.Load() != 1 {
 		t.Fatalf("expected 1 sidebar search call, got %d", searchCalls.Load())
@@ -696,5 +696,256 @@ func TestJiraWorkspaceSingleSubtaskAndGenericRemoteTitleUpgrade(t *testing.T) {
 	title0 := findWidgetNode(vr.Root, "linked_doc_title_0")
 	if title0 == nil || title0.Props.Text != "YAAS-300 详细技术方案" {
 		t.Fatalf("expected generic remote title upgraded to 'YAAS-300 详细技术方案', got %+v", title0)
+	}
+}
+
+func TestWorkloadPanelGanttCanvasAndFullClickability(t *testing.T) {
+	anchorDate := "2026-12-21" // Monday
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/rest/api/3/search/jql" {
+			_, _ = io.WriteString(w, `{
+				"issues": [
+					{"key":"YAAS-24676","fields":{"summary":"Harbor 联调","status":{"name":"进行中","statusCategory":{"key":"indeterminate"}},"customfield_10015":"2026-12-21","duedate":"2026-12-22","timeoriginalestimate":28800,"timespent":3600}},
+					{"key":"YAAS-25083","fields":{"summary":"SF 字段核对","status":{"name":"待办","statusCategory":{"key":"new"}},"customfield_10015":"2026-12-21","duedate":"2026-12-21","timeoriginalestimate":14400}},
+					{"key":"YAAS-25099","fields":{"summary":"待补全日期","status":{"name":"待办","statusCategory":{"key":"new"}}}}
+				],
+				"isLast": true
+			}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer srv.Close()
+
+	p := NewAtlassianPlugin()
+	caps := append(append([]string{}, modernWidgetsHostCaps...), godeplugin.CapabilityCanvas)
+	_, err := p.Initialize(context.Background(), godeplugin.InitParams{
+		ProtocolVersion:  godeplugin.ProtocolVersion,
+		HostCapabilities: caps,
+		Config:           map[string]string{"authMode": AuthModeAPIToken, "siteURL": srv.URL, "email": "dev@example.com"},
+		Secrets:          map[string]string{"apiToken": "tok"},
+	})
+	if err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	p.setWorkloadTarget(context.Background(), "week", anchorDate)
+
+	renderCaps := godeplugin.CapabilityList{godeplugin.CapabilityWidgets, godeplugin.CapabilityCanvas}
+	sess, _, err := p.Open(context.Background(), godeplugin.OpenRequest{
+		SessionID:          "wl-gantt",
+		ProviderID:         workloadPanelID,
+		Mode:               "panel",
+		Renderer:           "native",
+		RenderCapabilities: &renderCaps,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer sess.Close(context.Background())
+
+	// 1. Default view mode is "gantt" with valid ui.canvas/1 node + clickable detail keys.
+	vr, err := sess.View(context.Background(), godeplugin.ViewRequest{SessionID: "wl-gantt", ViewID: "main"})
+	if err != nil {
+		t.Fatalf("View: %v", err)
+	}
+	valCaps := []string{godeplugin.CapabilityNative, godeplugin.CapabilityWidgets, godeplugin.CapabilityCanvas}
+	if err := godeplugin.ValidateViewWithCapabilities(vr, valCaps); err != nil {
+		t.Fatalf("ValidateViewWithCapabilities gantt: %v", err)
+	}
+	canvasNode := findWidgetNode(vr.Root, ganttCanvasID)
+	if canvasNode == nil || canvasNode.Props.Canvas == nil {
+		t.Fatal("expected gantt canvas node in default gantt mode")
+	}
+	if findWidgetNode(vr.Root, "wl_open:YAAS-25083") == nil || findWidgetNode(vr.Root, "wl_open_pd:YAAS-25099") == nil {
+		t.Fatal("expected clickable issue key buttons in detail and pending tables")
+	}
+
+	// 2. CanvasProvider returns valid Gantt scene with day & task HitRegions.
+	cp, ok := sess.(godeplugin.CanvasProvider)
+	if !ok {
+		t.Fatal("expected workloadPanelSession to implement CanvasProvider")
+	}
+	cReq := godeplugin.CanvasRequest{
+		SessionID:    "wl-gantt",
+		ViewID:       "main",
+		NodeID:       ganttCanvasID,
+		ViewVersion:  vr.ViewVersion,
+		SceneVersion: canvasNode.Props.Canvas.SceneVersion,
+	}
+	scene, err := cp.Canvas(context.Background(), cReq)
+	if err != nil {
+		t.Fatalf("Canvas: %v", err)
+	}
+	if err := godeplugin.ValidateCanvasScene(cReq, scene); err != nil {
+		t.Fatalf("ValidateCanvasScene: %v", err)
+	}
+	hitIDs := make(map[string]bool, len(scene.HitRegions))
+	for _, h := range scene.HitRegions {
+		hitIDs[h.ID] = true
+	}
+	for _, want := range []string{"day:2026-12-21", "day:2026-12-22", "task:YAAS-24676", "task:YAAS-25083"} {
+		if !hitIDs[want] {
+			t.Fatalf("missing expected canvas hitRegion %q (got %v)", want, hitIDs)
+		}
+	}
+
+	// 3. Clicking a Gantt task bar opens Jira Workspace (detail tab).
+	clickTask, _ := json.Marshal(godeplugin.CanvasClickPayload{
+		HitID: "task:YAAS-25083", SceneVersion: cReq.SceneVersion, X: 120, Y: 160, ViewX: 120, ViewY: 160, Zoom: 1, Button: "left",
+	})
+	evTask, err := sess.Event(context.Background(), godeplugin.EventRequest{
+		SessionID: "wl-gantt", ViewID: "main", NodeID: ganttCanvasID, Type: "canvas.click", Payload: clickTask,
+	})
+	if err != nil {
+		t.Fatalf("canvas.click task: %v", err)
+	}
+	if effs := evTask.RequestedEffects(); len(effs) != 1 || effs[0].ActionID != "open_workspace" || effs[0].Payload != "YAAS-25083" {
+		t.Fatalf("unexpected task click effect: %+v", effs)
+	}
+
+	// 4. Clicking a Gantt day header drills down into that day!
+	clickDay, _ := json.Marshal(godeplugin.CanvasClickPayload{
+		HitID: "day:2026-12-22", SceneVersion: cReq.SceneVersion, X: 300, Y: 20, ViewX: 300, ViewY: 20, Zoom: 1, Button: "left",
+	})
+	if _, err := sess.Event(context.Background(), godeplugin.EventRequest{
+		SessionID: "wl-gantt", ViewID: "main", NodeID: ganttCanvasID, Type: "canvas.click", Payload: clickDay,
+	}); err != nil {
+		t.Fatalf("canvas.click day: %v", err)
+	}
+	vrDay, err := sess.View(context.Background(), godeplugin.ViewRequest{SessionID: "wl-gantt", ViewID: "main"})
+	if err != nil {
+		t.Fatalf("View after day drill: %v", err)
+	}
+	if err := godeplugin.ValidateViewWithCapabilities(vrDay, valCaps); err != nil {
+		t.Fatalf("ValidateViewWithCapabilities day drill: %v", err)
+	}
+	if badge := findWidgetNode(vrDay.Root, "wl_range_badge"); badge == nil || badge.Props.Text != "今日排期 · 2026-12-22" {
+		t.Fatalf("expected day drill to 2026-12-22, got %+v", badge)
+	}
+
+	// 5. Switch back to week + "cards" mode -> day drill buttons & daily task buttons clickable!
+	weekPayload, _ := json.Marshal(map[string]string{"id": "week"})
+	_, _ = sess.Event(context.Background(), godeplugin.EventRequest{SessionID: "wl-gantt", ViewID: "main", NodeID: "wl_period", Type: "select", Payload: weekPayload})
+	cardsPayload, _ := json.Marshal(map[string]string{"id": "cards"})
+	_, _ = sess.Event(context.Background(), godeplugin.EventRequest{SessionID: "wl-gantt", ViewID: "main", NodeID: "wl_view_mode", Type: "select", Payload: cardsPayload})
+
+	vrCards, err := sess.View(context.Background(), godeplugin.ViewRequest{SessionID: "wl-gantt", ViewID: "main"})
+	if err != nil {
+		t.Fatalf("View cards: %v", err)
+	}
+	if err := godeplugin.ValidateViewWithCapabilities(vrCards, valCaps); err != nil {
+		t.Fatalf("ValidateViewWithCapabilities cards: %v", err)
+	}
+	if findWidgetNode(vrCards.Root, "wl_day_drill:2026-12-21") == nil || findWidgetNode(vrCards.Root, "wl_day_open:0:YAAS-25083") == nil {
+		t.Fatal("expected clickable day drill and daily task buttons in cards mode")
+	}
+	evDayOpen, err := sess.Event(context.Background(), godeplugin.EventRequest{
+		SessionID: "wl-gantt", ViewID: "main", NodeID: "wl_day_open:0:YAAS-25083", Type: "activate",
+	})
+	if err != nil {
+		t.Fatalf("wl_day_open: %v", err)
+	}
+	if effs := evDayOpen.RequestedEffects(); len(effs) != 1 || effs[0].ActionID != "open_workspace" || effs[0].Payload != "YAAS-25083" {
+		t.Fatalf("unexpected wl_day_open effect: %+v", effs)
+	}
+}
+
+func TestJiraSidebarPrototypeAndWorkspaceTopbar(t *testing.T) {
+	today := time.Now().Format(time.DateOnly)
+	tomorrow := time.Now().AddDate(0, 0, 1).Format(time.DateOnly)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/rest/api/3/myself":
+			_, _ = io.WriteString(w, `{"accountId":"me-1","displayName":"Chuan Zhang"}`)
+		case r.URL.Path == "/rest/api/3/search/jql":
+			_, _ = io.WriteString(w, `{"issues":[
+				{"key":"YAAS-10","fields":{"summary":"今天到期的任务","status":{"name":"待办","statusCategory":{"key":"new"}},"priority":{"name":"P3"},"duedate":"`+today+`","timeestimate":7200}},
+				{"key":"YAAS-11","fields":{"summary":"明天到期的任务","status":{"name":"待办","statusCategory":{"key":"new"}},"priority":{"name":"P3"},"duedate":"`+tomorrow+`","timeestimate":14400}}
+			],"isLast":true}`)
+		case r.URL.Path == "/rest/api/3/issue/YAAS-10":
+			_, _ = io.WriteString(w, `{"key":"YAAS-10","fields":{"summary":"今天到期的任务","status":{"name":"待办","statusCategory":{"key":"new"}},"issuetype":{"name":"Task"}}}`)
+		case r.URL.Path == "/rest/api/3/issue/YAAS-11":
+			_, _ = io.WriteString(w, `{"key":"YAAS-11","fields":{"summary":"明天到期的任务","status":{"name":"待办","statusCategory":{"key":"new"}},"issuetype":{"name":"Task"}}}`)
+		default:
+			_, _ = io.WriteString(w, `{}`)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewAtlassianPlugin()
+	_, err := p.Initialize(context.Background(), godeplugin.InitParams{
+		ProtocolVersion:  godeplugin.ProtocolVersion,
+		HostCapabilities: modernWidgetsHostCaps,
+		Config:           map[string]string{"authMode": AuthModeAPIToken, "siteURL": srv.URL, "email": "dev@example.com"},
+		Secrets:          map[string]string{"apiToken": "tok"},
+	})
+	if err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	// Seed L3 detail cache for YAAS-10 to test warm-cache indicator on left Jira sidebar!
+	cl, _, _ := p.getClient()
+	cl.jiraCache.putDetail(&wsIssueDetail{wsIssueSummary: wsIssueSummary{Key: "YAAS-10", Summary: "今天到期的任务"}}, time.Now())
+
+	vrSB, err := p.QueryView(context.Background(), godeplugin.ViewQueryParams{Tab: "jira", FilterID: "my_open", Options: &godeplugin.ViewOptions{}})
+	if err != nil || len(vrSB.Items) != 2 {
+		t.Fatalf("QueryView jira: err=%v len=%d", err, len(vrSB.Items))
+	}
+	it0, it1 := vrSB.Items[0], vrSB.Items[1]
+	if it0.Card == nil || it0.Card.Deadline != "今天截止" || it0.Card.DeadlineTone != "error" {
+		t.Fatalf("expected 今天截止 red (error), got %+v", it0.Card)
+	}
+	if it0.Card.Key != "YAAS-10 ●" || strings.TrimPrefix(it0.Title, it0.Card.Key+" ") != "今天到期的任务" {
+		t.Fatalf("expected L3 warm-cache indicator without duplicating key in title, got key=%q title=%q", it0.Card.Key, it0.Title)
+	}
+	if it1.Card == nil || it1.Card.Deadline != "明天截止" || it1.Card.DeadlineTone != "warn" {
+		t.Fatalf("expected 明天截止 yellow (warn), got %+v", it1.Card)
+	}
+
+	// Open Jira Workspace on YAAS-10 then switch to YAAS-11 -> verify pill tabs, close x, spacer, L3 badge, compact ↗
+	p.setWorkspaceTarget(context.Background(), "YAAS-10")
+	wCap := godeplugin.CapabilityList{godeplugin.CapabilityWidgets}
+	sess, _, err := p.Open(context.Background(), godeplugin.OpenRequest{
+		SessionID: "ws-top", ProviderID: jiraWorkspacePanelID, Mode: "panel", Renderer: "native", RenderCapabilities: &wCap,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer sess.Close(context.Background())
+
+	p.setWorkspaceTarget(context.Background(), "YAAS-11")
+	vr, err := sess.View(context.Background(), godeplugin.ViewRequest{SessionID: "ws-top", ViewID: "main"})
+	if err != nil {
+		t.Fatalf("View: %v", err)
+	}
+	if err := godeplugin.ValidateViewWithCapabilities(vr, []string{godeplugin.CapabilityNative, godeplugin.CapabilityWidgets}); err != nil {
+		t.Fatalf("ValidateView topbar: %v", err)
+	}
+	for _, id := range []string{"tab_open:YAAS-10", "tab_close:YAAS-10", "tab_open:YAAS-11", "tab_close:YAAS-11", "ws_topbar_spacer", "swr_badge", "refresh", "act_open_browser"} {
+		if findWidgetNode(vr.Root, id) == nil {
+			t.Fatalf("missing topbar node %q", id)
+		}
+	}
+	if badge := findWidgetNode(vr.Root, "swr_badge"); badge.Props.Text != "⚡ L3 缓存命中 · 0ms" {
+		t.Fatalf("unexpected swr_badge text: %q", badge.Props.Text)
+	}
+	if br := findWidgetNode(vr.Root, "act_open_browser"); br.Props.Text != "↗" {
+		t.Fatalf("expected compact browser button '↗', got %q", br.Props.Text)
+	}
+	// Close YAAS-11 tab via tab_close:YAAS-11 -> falls back cleanly to YAAS-10!
+	if _, err := sess.Event(context.Background(), godeplugin.EventRequest{
+		SessionID: "ws-top", ViewID: "main", NodeID: "tab_close:YAAS-11", Type: "activate",
+	}); err != nil {
+		t.Fatalf("tab_close: %v", err)
+	}
+	vrAfter, err := sess.View(context.Background(), godeplugin.ViewRequest{SessionID: "ws-top", ViewID: "main"})
+	if err != nil {
+		t.Fatalf("View after close: %v", err)
+	}
+	if findWidgetNode(vrAfter.Root, "tab_open:YAAS-11") != nil || findWidgetNode(vrAfter.Root, "tab_open:YAAS-10") == nil {
+		t.Fatal("expected YAAS-11 tab closed and YAAS-10 retained")
 	}
 }

@@ -305,6 +305,12 @@ func issueCard(cl *CloudClient, iss JiraIssue, now time.Time, smart bool) godepl
 	item := jiraItem(cl, iss)
 	f := iss.Fields
 	info := &godeplugin.ViewCard{Key: iss.Key}
+	if cl != nil {
+		if _, fresh := cl.jiraCache.getDetail(iss.Key, now); fresh != cacheMiss {
+			info.Key = iss.Key + " ●"
+			item.Title = info.Key + " " + iss.Fields.Summary
+		}
+	}
 	item.Card = info
 	if f.Priority != nil {
 		info.Priority = f.Priority.Name
@@ -359,9 +365,10 @@ func issueCard(cl *CloudClient, iss JiraIssue, now time.Time, smart bool) godepl
 			info.DeadlineTone = "error"
 		case !done && days == 0:
 			info.Deadline = "今天截止"
-			info.DeadlineTone = "warn"
+			info.DeadlineTone = "error"
 		case !done && days == 1:
 			info.Deadline = "明天截止"
+			info.DeadlineTone = "warn"
 		default:
 			info.Deadline = date.Format("01/02") + " 截止"
 		}

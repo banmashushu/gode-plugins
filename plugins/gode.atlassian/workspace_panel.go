@@ -1222,27 +1222,59 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 	topBarChildren := []godeplugin.Node{
 		{ID: "toggle_sidebar", Type: "button", Props: godeplugin.NodeProps{Text: toggleLabel}, Events: []string{"activate"}},
 	}
-	if len(vm.OpenTabs) > 1 {
-		tabItems := make([]godeplugin.Option, 0, len(vm.OpenTabs))
-		selectedTab := ""
-		for _, tb := range vm.OpenTabs {
-			title := tb.Key
+	if len(vm.OpenTabs) > 0 {
+		visibleTabs := vm.OpenTabs
+		if len(visibleTabs) > 5 {
+			// Keep the active tab visible along with the most recent tabs.
+			start := len(visibleTabs) - 5
+			activeIdx := -1
+			for i, tb := range visibleTabs {
+				if strings.EqualFold(tb.Key, vm.ActiveKey) {
+					activeIdx = i
+					break
+				}
+			}
+			if activeIdx >= 0 && activeIdx < start {
+				start = activeIdx
+			}
+			visibleTabs = visibleTabs[start : start+5]
+		}
+		seenTab := make(map[string]bool, len(visibleTabs))
+		for _, tb := range visibleTabs {
+			key := strings.ToUpper(strings.TrimSpace(tb.Key))
+			if key == "" || seenTab[key] || !godeplugin.ValidSurfaceID("tab_open:"+key) || !godeplugin.ValidSurfaceID("tab_close:"+key) {
+				continue
+			}
+			seenTab[key] = true
+			title := key
 			if tb.Summary != "" {
-				title = truncateRunes(tb.Key+" · "+tb.Summary, 24)
+				title = truncateRunes(key+" · "+tb.Summary, 24)
 			}
-			tabItems = append(tabItems, godeplugin.Option{ID: tb.Key, Title: title})
-			if strings.EqualFold(tb.Key, vm.ActiveKey) {
-				selectedTab = tb.Key
+			tone := ""
+			if strings.EqualFold(key, vm.ActiveKey) {
+				tone = "accent"
+			}
+			topBarChildren = append(topBarChildren, godeplugin.Node{
+				ID:     "tab_open:" + key,
+				Type:   "button",
+				Props:  godeplugin.NodeProps{Text: title, Tone: tone},
+				Events: []string{"activate"},
+			})
+			if len(vm.OpenTabs) > 1 {
+				topBarChildren = append(topBarChildren, godeplugin.Node{
+					ID:     "tab_close:" + key,
+					Type:   "button",
+					Props:  godeplugin.NodeProps{Text: "×", Tone: "muted"},
+					Events: []string{"activate"},
+				})
 			}
 		}
-		if selectedTab == "" && len(tabItems) > 0 {
-			selectedTab = tabItems[0].ID
-		}
-		topBarChildren = append(topBarChildren,
-			godeplugin.Node{ID: "open_tabs", Type: "tabs", Props: godeplugin.NodeProps{Selected: selectedTab, Items: tabItems, Grow: 1}, Events: []string{"select"}},
-			godeplugin.Node{ID: "close_active_tab", Type: "button", Props: godeplugin.NodeProps{Text: "关闭标签"}, Events: []string{"activate"}},
-		)
 	}
+	topBarChildren = append(topBarChildren, godeplugin.Node{
+		ID:    "ws_topbar_spacer",
+		Type:  "text",
+		Props: godeplugin.NodeProps{Text: "", Grow: 1},
+	})
 	if swrBadge := cacheStatusBadge(vm.CacheStatus); swrBadge != nil {
 		topBarChildren = append(topBarChildren, *swrBadge)
 	}
@@ -1251,7 +1283,7 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 	)
 	if vm.ActiveIssue != nil && vm.ActiveIssue.ExternalURL != "" {
 		topBarChildren = append(topBarChildren,
-			godeplugin.Node{ID: "act_open_browser", Type: "button", Props: godeplugin.NodeProps{Text: "↗ 浏览器"}, Events: []string{"activate"}},
+			godeplugin.Node{ID: "act_open_browser", Type: "button", Props: godeplugin.NodeProps{Text: "↗"}, Events: []string{"activate"}},
 		)
 	}
 	rightChildren = append(rightChildren, godeplugin.Node{
@@ -2137,6 +2169,29 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 		s.markViewsDirtyLocked()
 		s.mu.Unlock()
 		return true, nil
+
+	case strings.HasPrefix(req.NodeID, "tab_open:") && req.Type == "activate":
+		if rawKey, ok := strings.CutPrefix(req.NodeID, "tab_open:"); ok {
+			key := strings.ToUpper(strings.TrimSpace(rawKey))
+			if jiraKeyExactRe.MatchString(key) {
+				if s.isAlreadyActive(key) {
+					return false, nil
+				}
+				s.handleWebMessage(ctx, wsMessage{Op: "select_issue", Key: key})
+				return true, nil
+			}
+		}
+		return false, nil
+
+	case strings.HasPrefix(req.NodeID, "tab_close:") && req.Type == "activate":
+		if rawKey, ok := strings.CutPrefix(req.NodeID, "tab_close:"); ok {
+			key := strings.ToUpper(strings.TrimSpace(rawKey))
+			if jiraKeyExactRe.MatchString(key) {
+				s.handleWebMessage(ctx, wsMessage{Op: "close_tab", Key: key})
+				return true, nil
+			}
+		}
+		return false, nil
 
 	case req.NodeID == "open_tabs" && req.Type == "select":
 		if json.Unmarshal(req.Payload, &idVal) == nil {

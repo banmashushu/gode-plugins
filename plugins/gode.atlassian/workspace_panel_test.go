@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/banmashushu/gode-plugins/pkg/godeplugin"
 )
@@ -1052,10 +1053,16 @@ func TestJiraWorkspaceAsyncOpenWithEventsCapability(t *testing.T) {
 	if err := json.Unmarshal(m1.Result, &vr1); err != nil || vr1.ViewVersion != 1 {
 		t.Fatalf("expected ViewVersion=1 on async open, got %+v err=%v", vr1, err)
 	}
+	raw1, _ := json.Marshal(vr1)
+	if strings.Contains(string(raw1), "异步工单") {
+		return
+	}
 
-	// Wait for host invalidation notification or poll until loaded.
+	// Wait for host invalidation notification when the first view rendered before load finished.
 	select {
 	case <-invalidated:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for surface/invalidate after async open")
 	case <-t.Context().Done():
 	}
 

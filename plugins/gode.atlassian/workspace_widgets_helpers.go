@@ -188,7 +188,7 @@ func cacheStatusBadge(status string) *godeplugin.Node {
 		return &godeplugin.Node{
 			ID:    "swr_badge",
 			Type:  "badge",
-			Props: godeplugin.NodeProps{Text: "⚡ 已缓存", Tone: "success"},
+			Props: godeplugin.NodeProps{Text: "⚡ L3 缓存命中 · 0ms", Tone: "success"},
 		}
 	case "syncing":
 		return &godeplugin.Node{

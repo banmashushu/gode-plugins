@@ -80,6 +80,7 @@ func TestJiraCacheSWRFreshStaleAndInvalidation(t *testing.T) {
 func TestThreeWayLinkageAndWorkspaceSWR(t *testing.T) {
 	var issueFetches atomic.Int32
 	var searchFetches atomic.Int32
+	today := time.Now().Format(time.DateOnly)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -90,8 +91,8 @@ func TestThreeWayLinkageAndWorkspaceSWR(t *testing.T) {
 			searchFetches.Add(1)
 			_, _ = w.Write([]byte(`{
 				"issues": [
-					{"key":"YAAS-101","fields":{"summary":"SF 字段核对","status":{"name":"待办","statusCategory":{"key":"new"}},"issuetype":{"name":"Sub-task","subtask":true},"priority":{"name":"P3"},"assignee":{"accountId":"me-1","displayName":"Chuan Zhang"},"duedate":"2026-12-21","timeestimate":14400,"timeoriginalestimate":14400,"customfield_10015":"2026-12-21"}},
-					{"key":"YAAS-102","fields":{"summary":"上传字段验证","status":{"name":"待办","statusCategory":{"key":"new"}},"issuetype":{"name":"Sub-task","subtask":true},"priority":{"name":"P3"},"assignee":{"accountId":"me-1","displayName":"Chuan Zhang"},"duedate":"2026-12-21","timeestimate":7200,"timeoriginalestimate":7200,"customfield_10015":"2026-12-21"}}
+					{"key":"YAAS-101","fields":{"summary":"SF 字段核对","status":{"name":"待办","statusCategory":{"key":"new"}},"issuetype":{"name":"Sub-task","subtask":true},"priority":{"name":"P3"},"assignee":{"accountId":"me-1","displayName":"Chuan Zhang"},"duedate":"` + today + `","timeestimate":14400,"timeoriginalestimate":14400,"customfield_10015":"` + today + `"}},
+					{"key":"YAAS-102","fields":{"summary":"上传字段验证","status":{"name":"待办","statusCategory":{"key":"new"}},"issuetype":{"name":"Sub-task","subtask":true},"priority":{"name":"P3"},"assignee":{"accountId":"me-1","displayName":"Chuan Zhang"},"duedate":"` + today + `","timeestimate":7200,"timeoriginalestimate":7200,"customfield_10015":"` + today + `"}}
 				],
 				"isLast": true
 			}`))
@@ -106,7 +107,7 @@ func TestThreeWayLinkageAndWorkspaceSWR(t *testing.T) {
 					"issuetype":{"name":"Sub-task","subtask":true},
 					"priority":{"name":"P3"},
 					"assignee":{"accountId":"me-1","displayName":"Chuan Zhang"},
-					"duedate":"2026-12-21",
+					"duedate":"` + today + `",
 					"timeestimate":14400
 				}
 			}`))

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"sort"
@@ -31,7 +32,7 @@ func (p *AtlassianPlugin) queryWorkloadView(ctx context.Context, cl *CloudClient
 		return result, nil
 	}
 	cl.jiraCache.putWorkload(w.Period, w.anchor.Format(time.DateOnly), w, time.Now())
-	result.StatusText = fmt.Sprintf("Jira · %d 个任务 · %d 待补全", len(w.Tasks), len(w.Pending))
+	result.StatusText = fmt.Sprintf("Jira · %d 个排期任务 · %d 待补全", len(w.Tasks), len(w.Pending))
 	query := strings.ToLower(strings.TrimSpace(params.Query))
 	result.Items = w.sidebarItems(cl.SiteURL, query, params.ParentID)
 	if len(result.Items) == 0 && query != "" {
@@ -40,82 +41,195 @@ func (p *AtlassianPlugin) queryWorkloadView(ctx context.Context, cl *CloudClient
 	return result, nil
 }
 
+func workloadShortEstimate(detail string) string {
+	// detail looks like "原始预估 4h · 工单累计 1h" or "原始预估待补全"
+	est, _, _ := strings.Cut(strings.TrimSpace(detail), " · ")
+	est = strings.TrimPrefix(est, "原始")
+	return strings.TrimSpace(est)
+}
+
+func workloadPendingBadge(reason string) string {
+	r := strings.TrimSpace(reason)
+	switch {
+	case strings.Contains(r, "开始日期") && strings.Contains(r, "截止日期"):
+		return "缺起止日期"
+	case strings.Contains(r, "开始日期"):
+		return "缺开始日期"
+	case strings.Contains(r, "截止日期") && strings.Contains(r, "早于"):
+		return "日期异常"
+	case strings.Contains(r, "截止日期"):
+		return "缺截止日期"
+	case strings.Contains(r, "原始预估"):
+		return "缺原始预估"
+	default:
+		return "待补全"
+	}
+}
+
 func (w *workload) sidebarItems(siteURL, query, parent string) []godeplugin.ViewItem {
 	pendingID := "workload:pending:" + w.Period
-	var items []godeplugin.ViewItem
-	add := func(key, title, uri, subtitle, badge, tone string) {
-		if query != "" && !strings.Contains(strings.ToLower(key+" "+title+" "+subtitle), query) {
-			return
+	makeTaskCard := func(task godeplugin.ScheduleTask) godeplugin.ViewItem {
+		sub := task.ID
+		if task.Status != "" {
+			sub += " · " + task.Status
 		}
-		if subtitle != "" {
-			subtitle = " · " + subtitle
-		}
-		items = append(items, godeplugin.ViewItem{
-			ID: "workload:" + key, Icon: "status", Title: title, Subtitle: key + subtitle,
-			DocumentURI: uri, Badge: badge, BadgeTone: tone,
-			ClickAction: &godeplugin.ActionButton{ID: "open_workspace", Label: "在工作台登记工时", Payload: key + "|worklog"},
-			ContextActions: []godeplugin.ContextAction{
-				{ID: "open_legacy_issue", Label: "在新标签页打开旧版详情", Payload: key},
-				{ID: "open_browser", Label: "在浏览器中打开", Payload: siteURL + "/browse/" + key},
+		hoursBadge := workloadPlanned(task.Hours, task.Incomplete)
+		return godeplugin.ViewItem{
+			ID:          "workload:" + task.ID,
+			Icon:        "clock",
+			Title:       task.Title,
+			Subtitle:    sub,
+			DocumentURI: task.DocumentURI,
+			Badge:       hoursBadge,
+			BadgeTone:   task.Tone,
+			Card: &godeplugin.ViewCard{
+				Key:          task.ID,
+				Priority:     cmp.Or(task.Status, "已排期"),
+				PriorityTone: task.Tone,
+				Remaining:    workloadShortEstimate(task.Detail),
 			},
-		})
-	}
-	if parent == pendingID || query != "" {
-		for _, item := range w.Pending {
-			add(item.ID, item.Title, item.DocumentURI, item.Subtitle, "待补全", "warn")
+			ClickAction: &godeplugin.ActionButton{ID: "open_workspace", Label: "在工作台登记工时", Payload: task.ID + "|worklog"},
+			ContextActions: []godeplugin.ContextAction{
+				{ID: "open_legacy_issue", Label: "在新标签页打开旧版详情", Payload: task.ID},
+				{ID: "open_browser", Label: "在浏览器中打开", Payload: siteURL + "/browse/" + task.ID},
+			},
 		}
+	}
+	makePendingCard := func(item godeplugin.LinkedItem) godeplugin.ViewItem {
+		sub := item.ID
+		if item.Subtitle != "" {
+			sub += " · " + item.Subtitle
+		}
+		return godeplugin.ViewItem{
+			ID:          "workload:" + item.ID,
+			Icon:        "status",
+			Title:       item.Title,
+			Subtitle:    sub,
+			DocumentURI: item.DocumentURI,
+			Badge:       workloadPendingBadge(item.Subtitle),
+			BadgeTone:   "warn",
+			Card: &godeplugin.ViewCard{
+				Key:          item.ID,
+				Priority:     "点此去工作台补齐",
+				PriorityTone: "warn",
+				Remaining:    truncateRunes(item.Subtitle, 24),
+			},
+			ClickAction: &godeplugin.ActionButton{ID: "open_workspace", Label: "在工作台补全", Payload: item.ID + "|worklog"},
+			ContextActions: []godeplugin.ContextAction{
+				{ID: "open_legacy_issue", Label: "在新标签页打开旧版详情", Payload: item.ID},
+				{ID: "open_browser", Label: "在浏览器中打开", Payload: siteURL + "/browse/" + item.ID},
+			},
+		}
+	}
+
+	// Legacy ParentID lazy expansion for pending group.
+	if parent == pendingID {
+		out := make([]godeplugin.ViewItem, 0, len(w.Pending))
+		for _, item := range w.Pending {
+			out = append(out, makePendingCard(item))
+		}
+		return out
 	}
 	if parent != "" {
-		return items
+		return nil
 	}
-	// Search the full selected period locally. In the default list, only
-	// show today's share of each task, including any multi-day work.
-	tasks := w.todayTasks
+
+	// Local search across the entire selected period + pending items.
 	if query != "" {
-		tasks = w.Tasks
-	}
-	for _, task := range tasks {
-		if query != "" && task.Incomplete {
-			continue // Already shown among pending matches.
-		}
-		add(task.ID, task.Title, task.DocumentURI, task.Status, workloadPlanned(task.Hours, task.Incomplete), task.Tone)
-	}
-	if query != "" {
-		return items
-	}
-	rank := map[string]int{"accent": -1, "ok": 1}
-	sort.SliceStable(items, func(i, j int) bool { return rank[items[i].BadgeTone] < rank[items[j].BadgeTone] })
-	summary := w.summary()
-	anchorDate := w.anchor.Format(time.DateOnly)
-	header := godeplugin.ViewItem{
-		ID: "workload:" + w.Period, Icon: "calendar", Title: summary.plan.Label + " · 查看排期",
-		Subtitle: summary.plan.Value + " / " + summary.capacity.Value, Badge: summary.balance.Label + " " + summary.balance.Value,
-		BadgeTone: summary.balance.Tone, DocumentURI: workloadURI(w.Period, w.anchor),
-		ClickAction: &godeplugin.ActionButton{ID: "open_workload_panel", Label: "打开我的工时与排期", Payload: w.Period + "|" + anchorDate},
-	}
-	count := fmt.Sprintf("今日任务  %d", len(items))
-	if w.Period == "day" {
-		header.Title = count
-	} else {
-		today := godeplugin.ViewItem{
-			ID: "workload:day", Icon: "clock", Title: count, DocumentURI: workloadURI("day", w.anchor), Subtitle: "休息日",
-			ClickAction: &godeplugin.ActionButton{ID: "open_workload_panel", Label: "查看今日排期", Payload: "day|" + anchorDate},
-		}
-		for _, d := range w.Days {
-			if d.Date == w.Today {
-				today.Subtitle = workloadPlanned(d.Planned, d.Incomplete) + " / " + workloadHours(d.Capacity)
-				if excess := workloadExcess(d); excess > 0 {
-					today.Badge = "超出 " + workloadPlanned(excess, d.Incomplete)
-					today.BadgeTone = "error"
-				}
-				break
+		var matched []godeplugin.ViewItem
+		for _, item := range w.Pending {
+			if strings.Contains(strings.ToLower(item.ID+" "+item.Title+" "+item.Subtitle), query) {
+				matched = append(matched, makePendingCard(item))
 			}
 		}
-		items = append([]godeplugin.ViewItem{today}, items...)
+		for _, task := range w.Tasks {
+			if task.Incomplete {
+				continue // Already included in Pending matches.
+			}
+			if strings.Contains(strings.ToLower(task.ID+" "+task.Title+" "+task.Status), query) {
+				matched = append(matched, makeTaskCard(task))
+			}
+		}
+		return matched
 	}
-	items = append([]godeplugin.ViewItem{header}, items...)
+
+	// Default prototype card + section layout:
+	// 1. Top Plan Overview Card (click -> workload_panel)
+	// 2. Section: 今日排期任务 (expanded, ViewCard per task -> Jira Workspace worklog tab)
+	// 3. Section: 待补全日期 / 预估 (collapsible, ViewCard per pending issue -> Jira Workspace)
+	todayCards := make([]godeplugin.ViewItem, 0, len(w.todayTasks))
+	for _, task := range w.todayTasks {
+		todayCards = append(todayCards, makeTaskCard(task))
+	}
+	rank := map[string]int{"accent": -1, "ok": 1}
+	sort.SliceStable(todayCards, func(i, j int) bool { return rank[todayCards[i].BadgeTone] < rank[todayCards[j].BadgeTone] })
+
+	summary := w.summary()
+	anchorDate := w.anchor.Format(time.DateOnly)
+	todaySubtitle := "今日休息"
+	todayTone := ""
+	for _, d := range w.Days {
+		if d.Date == w.Today {
+			todaySubtitle = "今日 " + workloadPlanned(d.Planned, d.Incomplete) + " / " + workloadHours(d.Capacity)
+			if excess := workloadExcess(d); excess > 0 {
+				todaySubtitle += " · 超出 " + workloadPlanned(excess, d.Incomplete)
+				todayTone = "error"
+			}
+			break
+		}
+	}
+	overloadText := ""
+	if summary.overload.Tone == "error" {
+		overloadText = "超载 " + summary.overload.Value
+	}
+	planKey := summary.plan.Label + " · 查看排期看板"
+	header := godeplugin.ViewItem{
+		ID:          "workload:" + w.Period,
+		Icon:        "calendar",
+		Title:       fmt.Sprintf("已排期 %s / %s · 点击右侧展开排期总览", summary.plan.Value, summary.capacity.Value),
+		Subtitle:    summary.plan.Value + " / " + summary.capacity.Value,
+		Badge:       summary.balance.Label + " " + summary.balance.Value,
+		BadgeTone:   summary.balance.Tone,
+		DocumentURI: workloadURI(w.Period, w.anchor),
+		Card: &godeplugin.ViewCard{
+			Key:          planKey,
+			Priority:     todaySubtitle,
+			PriorityTone: todayTone,
+			Remaining:    overloadText,
+		},
+		ClickAction: &godeplugin.ActionButton{ID: "open_workload_panel", Label: "打开我的工时与排期", Payload: w.Period + "|" + anchorDate},
+	}
+
+	items := []godeplugin.ViewItem{
+		header,
+		{
+			ID:       "workload:today:" + w.Period,
+			Icon:     "clock",
+			Title:    "今日排期任务",
+			Subtitle: "今日暂无已排期任务，点击上方计划卡片查看排期看板",
+			Section: &godeplugin.ViewSection{
+				Items: todayCards,
+			},
+		},
+	}
+
 	if len(w.Pending) > 0 {
-		items = append(items, godeplugin.ViewItem{ID: pendingID, Title: "待补全", Icon: "folder", Badge: strconv.Itoa(len(w.Pending)), BadgeTone: "warn", HasChildren: true})
+		pendingCards := make([]godeplugin.ViewItem, 0, len(w.Pending))
+		for _, item := range w.Pending {
+			pendingCards = append(pendingCards, makePendingCard(item))
+		}
+		items = append(items, godeplugin.ViewItem{
+			ID:        pendingID,
+			Icon:      "folder",
+			Title:     "待补全日期 / 预估",
+			Badge:     strconv.Itoa(len(w.Pending)),
+			BadgeTone: "warn",
+			Section: &godeplugin.ViewSection{
+				Items:     pendingCards,
+				Preview:   3,
+				Collapsed: len(pendingCards) > 3,
+			},
+		})
 	}
 	return items
 }

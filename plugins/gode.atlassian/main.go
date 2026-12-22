@@ -29,6 +29,7 @@ func main() {
 		Panel:   true,
 		Native:  true,
 		Widgets: true,
+		Canvas:  true,
 	}); err != nil {
 		fmt.Fprintf(os.Stderr, "gode-plugin-atlassian failed to register workload panel: %v\n", err)
 		os.Exit(1)

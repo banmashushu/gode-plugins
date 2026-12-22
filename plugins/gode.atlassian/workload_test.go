@@ -227,9 +227,11 @@ func TestWorkloadSidebarShowsDailySharesAndSearchesLocally(t *testing.T) {
 	if err != nil || view.ActiveFilt != "day" || len(view.Filters) != 3 || len(view.Items) != 3 {
 		t.Fatalf("unexpected sidebar: %+v, %v", view, err)
 	}
-	if view.Items[0].DocumentURI != workloadTestURI+"day/"+today || view.Items[0].BadgeTone != "error" ||
-		view.Items[1].Badge != "10.5h" || view.Items[1].DocumentURI != "gode-plugin://gode.atlassian/jira/TEST-1" || !view.Items[2].HasChildren {
-		t.Errorf("missing schedule, hours or pending items: %+v", view.Items)
+	if view.Items[0].DocumentURI != workloadTestURI+"day/"+today || view.Items[0].BadgeTone != "error" || view.Items[0].Card == nil ||
+		view.Items[1].Section == nil || len(view.Items[1].Section.Items) != 1 ||
+		view.Items[1].Section.Items[0].Badge != "10.5h" || view.Items[1].Section.Items[0].DocumentURI != "gode-plugin://gode.atlassian/jira/TEST-1" ||
+		view.Items[2].Section == nil || len(view.Items[2].Section.Items) != 1 {
+		t.Errorf("missing schedule card, hours or pending section: %+v", view.Items)
 	}
 	params.ParentID = view.Items[2].ID
 	child, err := p.QueryView(t.Context(), params)
@@ -255,11 +257,12 @@ func TestWorkloadWeekSidebarSeparatesTodayFromWeeklyHours(t *testing.T) {
 		return fmt.Sprintf(`{"issues":[{"key":"TEST-9","fields":{"summary":"Plan","customfield_10015":%q,"duedate":%q,"timeoriginalestimate":14400}}]}`, first, last)
 	})
 	view, err := p.QueryView(t.Context(), godeplugin.ViewQueryParams{Tab: "workload"})
-	if err != nil || view.ActiveFilt != "week" || len(view.Items) != 3 {
+	if err != nil || view.ActiveFilt != "week" || len(view.Items) != 2 {
 		t.Fatalf("unexpected week sidebar: %+v, %v", view, err)
 	}
-	if !strings.HasPrefix(view.Items[0].Subtitle, "4h / ") || view.Items[1].Subtitle != "2h / 8h" ||
-		view.Items[2].Badge != "2h" || view.Items[2].Subtitle != "TEST-9" {
+	if !strings.HasPrefix(view.Items[0].Subtitle, "4h / ") || view.Items[0].Card == nil || !strings.Contains(view.Items[0].Card.Priority, "2h / 8h") ||
+		view.Items[1].Section == nil || len(view.Items[1].Section.Items) != 1 ||
+		view.Items[1].Section.Items[0].Badge != "2h" || view.Items[1].Section.Items[0].Subtitle != "TEST-9" {
 		t.Errorf("weekly and daily totals or empty status incorrect: %+v", view.Items)
 	}
 }
