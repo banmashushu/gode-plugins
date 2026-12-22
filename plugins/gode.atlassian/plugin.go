@@ -257,7 +257,8 @@ func (p *AtlassianPlugin) Initialize(_ context.Context, params godeplugin.InitPa
 		slices.Contains(params.HostCapabilities, godeplugin.CapabilityPanel) &&
 		slices.Contains(params.HostCapabilities, godeplugin.CapabilityProviders) &&
 		slices.Contains(params.HostCapabilities, godeplugin.CapabilityNative) &&
-		slices.Contains(params.HostCapabilities, godeplugin.CapabilityWidgets)
+		slices.Contains(params.HostCapabilities, godeplugin.CapabilityWidgets) &&
+		slices.Contains(params.HostCapabilities, godeplugin.CapabilityCanvas)
 	p.mu.Unlock()
 	p.applyConfig(params.Config, params.Secrets)
 	cl, _, _ := p.getClient()
@@ -281,7 +282,7 @@ func (p *AtlassianPlugin) Initialize(_ context.Context, params godeplugin.InitPa
 	}
 	return godeplugin.InitResult{
 		Name:            "Atlassian Cloud (Confluence & Jira)",
-		Version:         "0.4.2",
+		Version:         "0.4.3",
 		ProtocolVersion: godeplugin.ProtocolVersion,
 		Capabilities:    negotiated,
 		StatusText:      status,

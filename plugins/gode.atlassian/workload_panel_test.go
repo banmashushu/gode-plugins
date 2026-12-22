@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -35,6 +36,7 @@ var modernWidgetsHostCaps = []string{
 	godeplugin.CapabilityProviders,
 	godeplugin.CapabilityNative,
 	godeplugin.CapabilityWidgets,
+	godeplugin.CapabilityCanvas,
 	godeplugin.CapabilityAction,
 }
 
@@ -947,5 +949,33 @@ func TestJiraSidebarPrototypeAndWorkspaceTopbar(t *testing.T) {
 	}
 	if findWidgetNode(vrAfter.Root, "tab_open:YAAS-11") != nil || findWidgetNode(vrAfter.Root, "tab_open:YAAS-10") == nil {
 		t.Fatal("expected YAAS-11 tab closed and YAAS-10 retained")
+	}
+}
+
+func TestAtlassianManifestPanelRenderersUnique(t *testing.T) {
+	raw, err := os.ReadFile("gode-plugin.json")
+	if err != nil {
+		t.Fatalf("ReadFile gode-plugin.json: %v", err)
+	}
+	var mf godeplugin.Manifest
+	if err := json.Unmarshal(raw, &mf); err != nil {
+		t.Fatalf("Unmarshal manifest: %v", err)
+	}
+	if len(mf.Contributes.Panels) < 2 {
+		t.Fatalf("expected at least 2 panels, got %d", len(mf.Contributes.Panels))
+	}
+	seenPanels := make(map[string]bool)
+	for _, panel := range mf.Contributes.Panels {
+		if panel.ID == "" || seenPanels[panel.ID] {
+			t.Fatalf("invalid or duplicate panel id %q", panel.ID)
+		}
+		seenPanels[panel.ID] = true
+		seenKind := make(map[string]bool)
+		for _, r := range panel.Renderers {
+			if r.Kind == "" || seenKind[r.Kind] {
+				t.Fatalf("panel %q has invalid or duplicate renderer kind %q", panel.ID, r.Kind)
+			}
+			seenKind[r.Kind] = true
+		}
 	}
 }
