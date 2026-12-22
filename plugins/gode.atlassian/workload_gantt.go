@@ -12,12 +12,12 @@ import (
 
 const (
 	ganttCanvasID = "wl_gantt_canvas"
-	ganttLabelW   = float32(92)
-	ganttDateH    = float32(38)
-	ganttMetricH  = float32(28)
-	ganttBodyPadY = float32(10)
-	ganttLaneH    = float32(42)
-	ganttBarH     = float32(30)
+	ganttLabelW   = float32(104)
+	ganttDateH    = float32(44)
+	ganttMetricH  = float32(34)
+	ganttBodyPadY = float32(12)
+	ganttLaneH    = float32(50)
+	ganttBarH     = float32(36)
 )
 
 type ganttBar struct {
@@ -29,12 +29,20 @@ type ganttBar struct {
 
 func ganttDayWidth(w *workload) float32 {
 	if w == nil || len(w.Days) <= 1 {
-		return 540
+		return 1280
 	}
 	if len(w.Days) <= 5 {
-		return 172
+		return 260
 	}
-	return 132
+	return 168
+}
+
+func ganttMinZoom(w *workload) float32 {
+	if w != nil && len(w.Days) > 7 {
+		// Keep month columns readable and horizontally pannable instead of shrinking to tiny text.
+		return 0.9
+	}
+	return 0.6
 }
 
 func layoutGanttBars(w *workload) ([]ganttBar, int) {
@@ -106,9 +114,9 @@ func ganttWorldSize(w *workload) (float32, float32) {
 	}
 	worldW := ganttLabelW + float32(days)*ganttDayWidth(w)
 	headerH := ganttDateH + 3*ganttMetricH
-	worldH := headerH + ganttBodyPadY + float32(lanes)*ganttLaneH + 18
-	if worldH < 240 {
-		worldH = 240
+	worldH := headerH + ganttBodyPadY + float32(lanes)*ganttLaneH + 20
+	if worldH < 416 {
+		worldH = 416
 	}
 	if worldW > godeplugin.MaxCanvasWorld {
 		worldW = godeplugin.MaxCanvasWorld
@@ -152,10 +160,10 @@ func buildWorkloadGanttScene(w *workload, req godeplugin.CanvasRequest) godeplug
 		{"可用工时", ganttDateH + 2*ganttMetricH, ganttMetricH},
 	}
 	for _, row := range leftLabels {
-		b.Text(10, row.y+(row.h-15)/2, row.label, 12, ganttLabelW-16, false, "left", "theme:textMuted")
+		b.Text(14, row.y+(row.h-16)/2, row.label, 13, ganttLabelW-22, false, "left", "theme:textMuted")
 		b.Line(0, row.y+row.h, worldW, row.y+row.h, "theme:border", 1, false, false)
 	}
-	b.Text(10, headerH+ganttBodyPadY+10, "任务排期", 12, ganttLabelW-16, false, "left", "theme:textMuted")
+	b.Text(14, headerH+ganttBodyPadY+12, "任务排期", 13, ganttLabelW-22, false, "left", "theme:textMuted")
 	b.Line(ganttLabelW, 0, ganttLabelW, worldH, "theme:border", 1, false, false)
 
 	weekdays := [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
@@ -179,9 +187,9 @@ func buildWorkloadGanttScene(w *workload, req godeplugin.CanvasRequest) godeplug
 			dayNum = fmt.Sprintf("%d", t.Day())
 		}
 		if isToday && dayNum != "" {
-			b.Text(colX+6, (ganttDateH-16)/2, dayLabel+" · 今天", 12.5, dayW-12, true, "center", "theme:accent")
+			b.Text(colX+8, (ganttDateH-17)/2, dayLabel+" · 今天", 13.5, dayW-16, true, "center", "theme:accent")
 		} else {
-			b.Text(colX+6, (ganttDateH-15)/2, dayLabel, 12, dayW-12, true, "center", "theme:text")
+			b.Text(colX+8, (ganttDateH-17)/2, dayLabel, 13, dayW-16, true, "center", "theme:text")
 		}
 		dayHitID := "day:" + d.Date
 		if godeplugin.ValidSurfaceID(dayHitID) {
@@ -206,7 +214,7 @@ func buildWorkloadGanttScene(w *workload, req godeplugin.CanvasRequest) godeplug
 		if planFill != "" {
 			b.Rect(colX+1, planY+1, dayW-2, ganttMetricH-2, 0, planFill, "", 0, false)
 		}
-		b.Text(colX+4, planY+(ganttMetricH-15)/2, workloadPlanned(d.Planned, d.Incomplete), 12, dayW-8, true, "center", planColor)
+		b.Text(colX+6, planY+(ganttMetricH-17)/2, workloadPlanned(d.Planned, d.Incomplete), 13.5, dayW-12, true, "center", planColor)
 
 		// Row 2: 剩余工时
 		remY := ganttDateH + ganttMetricH
@@ -227,11 +235,11 @@ func buildWorkloadGanttScene(w *workload, req godeplugin.CanvasRequest) godeplug
 		if remFill != "" {
 			b.Rect(colX+1, remY+1, dayW-2, ganttMetricH-2, 0, remFill, "", 0, false)
 		}
-		b.Text(colX+4, remY+(ganttMetricH-15)/2, remText, 12, dayW-8, true, "center", remColor)
+		b.Text(colX+6, remY+(ganttMetricH-17)/2, remText, 13.5, dayW-12, true, "center", remColor)
 
 		// Row 3: 可用工时
 		capY := ganttDateH + 2*ganttMetricH
-		b.Text(colX+4, capY+(ganttMetricH-15)/2, workloadHours(d.Capacity), 11.5, dayW-8, false, "center", "theme:textMuted")
+		b.Text(colX+6, capY+(ganttMetricH-16)/2, workloadHours(d.Capacity), 12.5, dayW-12, false, "center", "theme:textMuted")
 	}
 
 	// Re-draw horizontal dividers cleanly over metric cells
@@ -241,14 +249,14 @@ func buildWorkloadGanttScene(w *workload, req godeplugin.CanvasRequest) godeplug
 
 	// Task Gantt bars
 	if len(bars) == 0 {
-		b.Text(ganttLabelW+16, headerH+ganttBodyPadY+14, "当前周期内暂无已排期任务", 12.5, worldW-ganttLabelW-32, false, "center", "theme:textMuted")
+		b.Text(ganttLabelW+16, headerH+ganttBodyPadY+24, "当前周期内暂无已排期任务", 13.5, worldW-ganttLabelW-32, false, "center", "theme:textMuted")
 	} else {
 		for _, bar := range bars {
 			key := strings.ToUpper(strings.TrimSpace(bar.Task.ID))
-			barX := ganttLabelW + float32(bar.StartCol)*dayW + 6
-			barW := float32(bar.EndCol-bar.StartCol+1)*dayW - 12
-			if barW < 40 {
-				barW = 40
+			barX := ganttLabelW + float32(bar.StartCol)*dayW + 8
+			barW := float32(bar.EndCol-bar.StartCol+1)*dayW - 16
+			if barW < 48 {
+				barW = 48
 			}
 			barY := headerH + ganttBodyPadY + float32(bar.Lane)*ganttLaneH + (ganttLaneH-ganttBarH)/2
 
@@ -266,24 +274,24 @@ func buildWorkloadGanttScene(w *workload, req godeplugin.CanvasRequest) godeplug
 				dotColor = "theme:success"
 			}
 
-			b.Rect(barX, barY, barW, ganttBarH, 6, fill, stroke, 1, false)
-			b.ClipPush(barX+1, barY+1, barW-2, ganttBarH-2, 5)
-			b.Circle(barX+12, barY+ganttBarH/2, 3.5, dotColor, "", 0)
+			b.Rect(barX, barY, barW, ganttBarH, 7, fill, stroke, 1, false)
+			b.ClipPush(barX+1, barY+1, barW-2, ganttBarH-2, 6)
+			b.Circle(barX+14, barY+ganttBarH/2, 4, dotColor, "", 0)
 
 			hoursText := workloadPlanned(bar.Task.Hours, bar.Task.Incomplete)
-			hoursW := float32(44)
-			titleX := barX + 21
-			titleW := barW - 21 - hoursW - 6
+			hoursW := float32(48)
+			titleX := barX + 24
+			titleW := barW - 24 - hoursW - 10
 			if titleW < 24 {
-				titleW = barW - 26
+				titleW = barW - 28
 			}
 			title := strings.TrimSpace(bar.Task.Title)
 			if title == "" {
 				title = key
 			}
-			b.Text(titleX, barY+(ganttBarH-15)/2, title, 12, titleW, false, "left", "theme:text")
+			b.Text(titleX, barY+(ganttBarH-17)/2, title, 13, titleW, false, "left", "theme:text")
 			if barW >= 80 {
-				b.Text(barX+barW-hoursW-6, barY+(ganttBarH-14)/2, hoursText, 11.5, hoursW, true, "right", "theme:textMuted")
+				b.Text(barX+barW-hoursW-8, barY+(ganttBarH-16)/2, hoursText, 12.5, hoursW, true, "right", "theme:textMuted")
 			}
 			b.ClipPop()
 

@@ -1,7 +1,7 @@
 {
   "id": "gode.atlassian",
   "name": "Atlassian Cloud (Confluence & Jira)",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "publisher": "banmashushu",
   "description": "在 Gode 按视图筛选和排序 Jira 工单，收藏、检索 Confluence 文档，管理个人排期、工时和改动历史。",
   "category": "collaboration",

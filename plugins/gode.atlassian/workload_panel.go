@@ -655,7 +655,7 @@ func (s *workloadPanelSession) renderView(configured bool, period, anchor, viewM
 							Label:        "任务排期甘特图",
 							WorldWidth:   worldW,
 							WorldHeight:  worldH,
-							MinZoom:      0.5,
+							MinZoom:      ganttMinZoom(w),
 							MaxZoom:      2.0,
 							GridStyle:    "none",
 							PanZoom:      true,
