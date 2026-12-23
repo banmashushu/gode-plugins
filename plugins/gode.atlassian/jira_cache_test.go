@@ -230,9 +230,25 @@ func TestThreeWayLinkageAndWorkspaceSWR(t *testing.T) {
 		t.Fatalf("View2: %v", err)
 	}
 	rawView, _ := json.Marshal(view2.Root)
-	for _, want := range []string{`"id":"act_run_task"`, `"id":"act_send_to_ai"`, `"id":"act_workload"`, `"id":"open_doc:8849201"`, `"id":"toggle_sidebar"`} {
+	for _, want := range []string{`"id":"status_select"`, `"id":"act_run_task"`, `"id":"act_send_to_ai"`, `"id":"toggle_more_actions"`, `"id":"open_doc:8849201"`, `"id":"toggle_sidebar"`} {
 		if !strings.Contains(string(rawView), want) {
 			t.Fatalf("expected %s in workspace view: %s", want, string(rawView))
+		}
+	}
+	// Expanding "more" reveals secondary actions like act_workload and act_copy_branch.
+	if _, err := sess.Event(context.Background(), godeplugin.EventRequest{
+		ViewID: "main", OpID: "op-more", NodeID: "toggle_more_actions", Type: "activate",
+	}); err != nil {
+		t.Fatalf("Event toggle_more_actions: %v", err)
+	}
+	viewMore, err := sess.View(context.Background(), godeplugin.ViewRequest{ViewID: "main"})
+	if err != nil {
+		t.Fatalf("ViewMore: %v", err)
+	}
+	rawMore, _ := json.Marshal(viewMore.Root)
+	for _, want := range []string{`"id":"act_workload"`, `"id":"act_copy_branch"`} {
+		if !strings.Contains(string(rawMore), want) {
+			t.Fatalf("expected %s after expanding more actions: %s", want, string(rawMore))
 		}
 	}
 

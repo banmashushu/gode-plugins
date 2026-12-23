@@ -407,7 +407,7 @@ func TestJiraWorkspacePrototypeAlignmentConfluenceRankingAndSubtasks(t *testing.
 	tag0 := findWidgetNode(row0, "linked_doc_tag_0")
 	title0 := findWidgetNode(row0, "linked_doc_title_0")
 	open0 := findWidgetNode(row0, "open_doc:8849201")
-	if tag0 == nil || tag0.Props.Text != "技术方案" || title0 == nil || !strings.Contains(title0.Props.Text, "技术方案") || open0 == nil {
+	if tag0 == nil || !strings.HasPrefix(tag0.Props.Text, "技术方案") || title0 == nil || !strings.Contains(title0.Props.Text, "技术方案") || open0 == nil {
 		t.Fatalf("expected findPlans tech spec ranked #1, got row0=%+v", row0)
 	}
 	if findWidgetNode(vr.Root, "linked_doc_row_2") != nil {

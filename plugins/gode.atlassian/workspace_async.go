@@ -71,6 +71,10 @@ func (s *jiraWorkspaceSession) stopAsyncTimers() {
 		s.retryTimer.Stop()
 		s.retryTimer = nil
 	}
+	if s.delayedTransition != nil && s.delayedTransition.timer != nil {
+		s.delayedTransition.timer.Stop()
+		s.delayedTransition = nil
+	}
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()

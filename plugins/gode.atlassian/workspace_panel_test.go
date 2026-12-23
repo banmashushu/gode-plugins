@@ -466,9 +466,9 @@ func TestJiraWorkspaceNativeWidgetsLifecycleAndMutations(t *testing.T) {
 		t.Fatalf("expected expanded child node in issue_tree: %s", string(raw))
 	}
 
-	// 2. Navigate to subtask via children_list and transition it to Done.
-	dispatch("op-kid", "children_list", "list.activate", map[string]string{"id": "kid:PROJ-102"})
-	dispatch("op-tr", "tr:31", "activate", nil)
+	// 2. Navigate to subtask via inline child row and transition it to Done via status_select.
+	dispatch("op-kid", "kid_open:PROJ-102", "activate", nil)
+	dispatch("op-tr", "status_select", "change", map[string]string{"value": "tr:31"})
 	mu.Lock()
 	doneOK := subtaskDone
 	mu.Unlock()
@@ -840,14 +840,14 @@ func TestJiraWorkspaceUXOptimizationsEndToEnd(t *testing.T) {
 		return er
 	}
 
-	// 1. Initial view has ViewVersion == 1 and required-field transition button "完成 → 已完成…".
+	// 1. Initial view has ViewVersion == 1 and required-field transition option in status_select.
 	vr := getView(3)
 	if vr.ViewVersion != 1 {
 		t.Fatalf("want initial ViewVersion=1, got %d", vr.ViewVersion)
 	}
 	raw, _ := json.Marshal(vr)
-	if !strings.Contains(string(raw), "toggle_sidebar") || !strings.Contains(string(raw), "完成 → 已完成…") {
-		t.Fatalf("expected sidebar toggle and required-field transition button: %s", string(raw))
+	if !strings.Contains(string(raw), "toggle_sidebar") || !strings.Contains(string(raw), "→ 已完成 · 完成（需填项）") {
+		t.Fatalf("expected sidebar toggle and required-field transition option: %s", string(raw))
 	}
 	// Expand embedded sidebar to test sidebar count badge, search_input, and issue_tree.
 	er := sendEv(301, "op-open-sb", vr.ViewVersion, "toggle_sidebar", "activate", `{}`)
@@ -889,7 +889,7 @@ func TestJiraWorkspaceUXOptimizationsEndToEnd(t *testing.T) {
 	er = sendEv(7, "op-flt-open", vr.ViewVersion, "children_filter", "select", `{"id":"open"}`)
 	vr = getView(8)
 	raw, _ = json.Marshal(vr)
-	if strings.Contains(string(raw), `"id":"kid:PROJ-101"`) || !strings.Contains(string(raw), `"id":"kid:PROJ-102"`) {
+	if strings.Contains(string(raw), `"id":"kid_row:PROJ-101"`) || !strings.Contains(string(raw), `"id":"kid_row:PROJ-102"`) {
 		t.Fatalf("expected open filter to exclude done PROJ-101 and include PROJ-102: %s", string(raw))
 	}
 
@@ -907,8 +907,8 @@ func TestJiraWorkspaceUXOptimizationsEndToEnd(t *testing.T) {
 		t.Fatalf("expected oldest comment first after toggle: %s", string(raw))
 	}
 
-	// 6. Clicking required-field transition opens inline form; filling & confirming submits resolution.
-	sendEv(13, "op-tr-open", vr.ViewVersion, "tr:31", "activate", "")
+	// 6. Selecting required-field transition opens inline form; filling & confirming submits resolution.
+	sendEv(13, "op-tr-open", vr.ViewVersion, "status_select", "change", `{"value":"tr:31"}`)
 	vr = getView(14)
 	raw, _ = json.Marshal(vr)
 	if !strings.Contains(string(raw), "tr_form_card") || !strings.Contains(string(raw), "tr_field:resolution") {
@@ -940,7 +940,7 @@ func TestJiraWorkspaceUXOptimizationsEndToEnd(t *testing.T) {
 	// 8. Switching to PROJ-102 clears previous issue's new_child_summary draft.
 	sendEv(21, "op-tab-ov", vr.ViewVersion, "detail_tab", "select", `{"id":"overview"}`)
 	vr = getView(22)
-	sendEv(23, "op-switch-102", vr.ViewVersion, "children_list", "list.activate", `{"id":"kid:PROJ-102"}`)
+	sendEv(23, "op-switch-102", vr.ViewVersion, "kid_open:PROJ-102", "activate", "")
 	vr = getView(24)
 	raw, _ = json.Marshal(vr)
 	if strings.Contains(string(raw), "draft child") {

@@ -490,6 +490,19 @@ func isEpicIssueType(t JiraIssueType) bool {
 	return strings.EqualFold(name, "epic") || strings.Contains(name, "史诗") || strings.Contains(name, "史詩")
 }
 
+// isStoryIssueType verifies whether a Jira issue type is a Story (matching the
+// branch-naming rule: never guess Story from display-only heuristics on subtasks or Epics).
+func isStoryIssueType(t JiraIssueType) bool {
+	if t.Subtask || isEpicIssueType(t) {
+		return false
+	}
+	name := strings.TrimSpace(t.Name)
+	lower := strings.ToLower(name)
+	return strings.EqualFold(name, "story") ||
+		strings.Contains(lower, "story") ||
+		strings.Contains(name, "故事")
+}
+
 func isJiraStatusDone(st JiraIssueStatus) bool {
 	if cat := strings.TrimSpace(st.StatusCategory.Key); cat != "" {
 		return strings.EqualFold(cat, "done")

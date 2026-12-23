@@ -34,6 +34,7 @@ type AtlassianPlugin struct {
 	cloudID           string
 	defaultJQL        string
 	spaceKey          string
+	branchTemplate    string
 	workloadConfig    workloadConfig
 	locale            string
 	account           string
@@ -202,6 +203,7 @@ func (p *AtlassianPlugin) applyConfig(cfg, sec map[string]string) {
 		p.defaultJQL = defaultJiraJQL
 	}
 	p.spaceKey = strings.TrimSpace(cfg["confluenceSpaceKey"])
+	p.branchTemplate = strings.TrimSpace(cfg["branchTemplate"])
 	p.workloadConfig = parseWorkloadConfig(cfg)
 
 	if mode == AuthModeOAuth2 {
@@ -290,7 +292,7 @@ func (p *AtlassianPlugin) Initialize(_ context.Context, params godeplugin.InitPa
 	}
 	return godeplugin.InitResult{
 		Name:            "Atlassian Cloud (Confluence & Jira)",
-		Version:         "0.4.5",
+		Version:         "0.4.6",
 		ProtocolVersion: godeplugin.ProtocolVersion,
 		Capabilities:    negotiated,
 		StatusText:      status,

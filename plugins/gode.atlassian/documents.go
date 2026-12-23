@@ -173,13 +173,42 @@ func (p *AtlassianPlugin) openJiraDocument(ctx context.Context, cl *CloudClient,
 	for _, pid := range ExtractConfluencePageIDs(allText.String()) {
 		addLinked(pid, "", cl.SiteURL+"/wiki/pages/viewpage.action?pageId="+pid)
 	}
-	// Keep explicit links. Look for a design as well if the issue only links
-	// to unrelated material (e.g. product notes).
+	// Keep explicit links. Look for parent Story remote links and smart CQL
+	// search as well if the issue doesn't already link a formal design doc.
 	hasPlan := false
 	for _, item := range linkedMap {
 		if designTitle.MatchString(item.Title) {
 			hasPlan = true
 			break
+		}
+	}
+	if !hasPlan && issue.Fields.Parent != nil {
+		parentKey := strings.ToUpper(strings.TrimSpace(issue.Fields.Parent.Key))
+		if jiraKeyExactRe.MatchString(parentKey) && !strings.EqualFold(parentKey, issue.Key) {
+			parentLinks, ok := cl.jiraCache.getRemoteLinks(parentKey, time.Now())
+			if !ok {
+				pCtx, pCancel := context.WithTimeout(ctx, 4*time.Second)
+				if fetched, pErr := cl.GetJiraRemoteLinks(pCtx, parentKey); pErr == nil {
+					parentLinks = fetched
+					cl.jiraCache.putRemoteLinks(parentKey, fetched, time.Now())
+				}
+				pCancel()
+			}
+			for _, rl := range parentLinks {
+				for _, pid := range ExtractConfluencePageIDs(rl.Object.URL) {
+					prevCount := len(linkedOrder)
+					addLinked(pid, rl.Object.Title, rl.Object.URL)
+					if len(linkedOrder) > prevCount {
+						item := linkedMap[pid]
+						item.Subtitle = "父工单 Confluence 关联文档"
+						item.AutoAttachForAI = designTitle.MatchString(item.Title) || strings.HasPrefix(item.Title, "Confluence Page #")
+						linkedMap[pid] = item
+					}
+					if designTitle.MatchString(linkedMap[pid].Title) {
+						hasPlan = true
+					}
+				}
+			}
 		}
 	}
 	if !hasPlan {
@@ -194,7 +223,7 @@ func (p *AtlassianPlugin) openJiraDocument(ctx context.Context, cl *CloudClient,
 			addLinked(pg.ID, pg.Title, ext)
 			item := linkedMap[pg.ID]
 			item.Title = pg.Title
-			item.Subtitle = "Confluence · 匹配的技术方案"
+			item.Subtitle = "Confluence · 自动匹配的技术方案"
 			linkedMap[pg.ID] = item
 		}
 		if len(found) == 0 {

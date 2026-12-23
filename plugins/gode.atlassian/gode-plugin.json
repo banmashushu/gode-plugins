@@ -1,7 +1,7 @@
 {
   "id": "gode.atlassian",
   "name": "Atlassian Cloud (Confluence & Jira)",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "publisher": "banmashushu",
   "description": "在 Gode 按视图筛选和排序 Jira 工单，收藏、检索 Confluence 文档，管理个人排期、工时和改动历史。",
   "category": "collaboration",
@@ -245,6 +245,13 @@
         "type": "string",
         "placeholder": "2027-01-02=8,2027-01-04=4",
         "description": "默认周末和元旦休息，其他工作日按上方工时计算。按日期设置可用小时数，0 表示休息，多个日期用逗号分隔。"
+      },
+      {
+        "key": "branchTemplate",
+        "label": "复制分支名模板（可选）",
+        "type": "string",
+        "placeholder": "{primary}_{topic}",
+        "description": "留空默认 feat/{key}-{slug}。设为 {primary}_{topic} 时，子任务会自动取已验证的父 Story 单号作为 {primary}（未验证父 Story 时提示不猜测）。支持占位符：{key}、{primary}、{topic}、{slug}。"
       }
     ]
   }

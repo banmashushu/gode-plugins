@@ -77,6 +77,7 @@ type wsParentRef struct {
 	Summary   string `json:"summary,omitempty"`
 	IssueType string `json:"issueType,omitempty"`
 	TypeKind  string `json:"typeKind,omitempty"`
+	IsStory   bool   `json:"isStory,omitempty"`
 }
 
 type wsTransitionOption struct {
@@ -98,7 +99,8 @@ type wsLinkedDoc struct {
 	PageID string `json:"pageId"`
 	Title  string `json:"title"`
 	URL    string `json:"url,omitempty"`
-	Kind   string `json:"kind,omitempty"` // "design" | "inline" | "remote"
+	Kind   string `json:"kind,omitempty"`   // "design" | "inline" | "remote"
+	Source string `json:"source,omitempty"` // "remote" | "parent_remote" | "inline" | "search"
 	Rank   int    `json:"rank,omitempty"`
 }
 
@@ -176,7 +178,13 @@ type jiraWorkspaceSession struct {
 	commentDraft      string
 	worklogTime       string
 	worklogComment    string
+	moreActionsOpen   bool
 	pendingTransition *wsPendingTransition
+	delayedTransition *wsDelayedTransition
+	delayedSeq        uint64
+	rowTransition     *wsRowTransitionMenu
+	transitionDelay   time.Duration
+	transitionTick    time.Duration
 	me                JiraUser
 	sidebar           []wsIssueSummary
 	expanded          map[string]bool
@@ -675,6 +683,7 @@ func (s *jiraWorkspaceSession) selectIssueForSeq(ctx context.Context, rawKey str
 			Summary:   strings.TrimSpace(issue.Fields.Parent.Fields.Summary),
 			IssueType: strings.TrimSpace(issue.Fields.Parent.Fields.IssueType.Name),
 			TypeKind:  classifyIssueTypeKind(issue.Fields.Parent.Fields.IssueType),
+			IsStory:   isStoryIssueType(issue.Fields.Parent.Fields.IssueType),
 		}
 	}
 
@@ -732,32 +741,13 @@ func (s *jiraWorkspaceSession) selectIssueForSeq(ctx context.Context, rawKey str
 	}
 
 	if tr := <-transCh; tr.err == nil {
-		seenTr := make(map[string]bool, len(tr.list))
-		for _, t := range tr.list {
-			tid := strings.TrimSpace(t.ID)
-			if tid == "" || seenTr[tid] || !godeplugin.ValidSurfaceID("tr:"+tid) {
-				continue
-			}
-			seenTr[tid] = true
-			toName := strings.TrimSpace(t.To.Name)
-			name := strings.TrimSpace(t.Name)
-			if toName == "" {
-				toName = name
-			}
-			detail.Transitions = append(detail.Transitions, wsTransitionOption{
-				ID:          tid,
-				Name:        cmp.Or(name, toName, tid),
-				ToName:      toName,
-				StatusTone:  statusTone(t.To.StatusCategory.Key),
-				NeedsFields: transitionNeedsPrompt(t),
-			})
-		}
+		detail.Transitions = buildWSTransitionOptions(tr.list)
 	}
 
-	// Collect linked Confluence docs from Jira remote links, inline URLs, and
-	// smart tech-spec discovery (findPlans) when no design doc is explicitly linked.
+	// Collect linked Confluence docs from Jira remote links, parent Story remote
+	// links, inline URLs, and smart tech-spec discovery (findPlans).
 	docsByID := make(map[string]wsLinkedDoc)
-	upsertDoc := func(pid, title, linkURL, kind string, rank int) {
+	upsertDoc := func(pid, title, linkURL, kind, source string, rank int) {
 		pid = strings.TrimSpace(pid)
 		if !validWikiID(pid) || !godeplugin.ValidSurfaceID("open_doc:"+pid) {
 			return
@@ -780,6 +770,9 @@ func (s *jiraWorkspaceSession) selectIssueForSeq(ctx context.Context, rawKey str
 			if rank > existing.Rank {
 				existing.Rank = rank
 				existing.Kind = kind
+				if source != "" {
+					existing.Source = source
+				}
 			}
 			if cleanURL != "" && (existing.URL == "" || strings.Contains(existing.URL, "viewpage.action?pageId=")) {
 				existing.URL = cleanURL
@@ -792,22 +785,23 @@ func (s *jiraWorkspaceSession) selectIssueForSeq(ctx context.Context, rawKey str
 			Title:  cmp.Or(cleanTitle, "Confluence 文档 #"+pid),
 			URL:    cmp.Or(cleanURL, cl.SiteURL+"/wiki/pages/viewpage.action?pageId="+pid),
 			Kind:   kind,
+			Source: source,
 			Rank:   rank,
 		}
 	}
 	if rl := <-remoteCh; rl.err == nil {
 		for _, item := range rl.links {
 			for _, pid := range ExtractConfluencePageIDs(item.Object.URL) {
-				upsertDoc(pid, item.Object.Title, item.Object.URL, "remote", 10)
+				upsertDoc(pid, item.Object.Title, item.Object.URL, "remote", "remote", 10)
 			}
 		}
 	}
 	for _, pid := range ExtractConfluencePageIDs(descMD) {
-		upsertDoc(pid, "", "", "inline", 40)
+		upsertDoc(pid, "", "", "inline", "inline", 40)
 	}
 	for _, cm := range detail.Comments {
 		for _, pid := range ExtractConfluencePageIDs(cm.Body) {
-			upsertDoc(pid, "", "", "inline", 30)
+			upsertDoc(pid, "", "", "inline", "inline", 30)
 		}
 	}
 	hasDesign := false
@@ -815,6 +809,28 @@ func (s *jiraWorkspaceSession) selectIssueForSeq(ctx context.Context, rawKey str
 		if d.Kind == "design" || designTitle.MatchString(d.Title) {
 			hasDesign = true
 			break
+		}
+	}
+	if !hasDesign && parentKey != "" && s.isCurrentSelectSeq(expectedSeq) {
+		parentLinks, ok := cl.jiraCache.getRemoteLinks(parentKey, now)
+		if !ok {
+			prCtx, prCancel := context.WithTimeout(ctx, 3*time.Second)
+			if fetched, pErr := cl.GetJiraRemoteLinks(prCtx, parentKey); pErr == nil {
+				parentLinks = fetched
+				cl.jiraCache.putRemoteLinks(parentKey, fetched, now)
+			}
+			prCancel()
+		}
+		for _, item := range parentLinks {
+			for _, pid := range ExtractConfluencePageIDs(item.Object.URL) {
+				upsertDoc(pid, item.Object.Title, item.Object.URL, "remote", "parent_remote", 20)
+			}
+		}
+		for _, d := range docsByID {
+			if d.Kind == "design" || designTitle.MatchString(d.Title) {
+				hasDesign = true
+				break
+			}
 		}
 	}
 	if hasDesign || !s.isCurrentSelectSeq(expectedSeq) {
@@ -825,7 +841,7 @@ func (s *jiraWorkspaceSession) selectIssueForSeq(ctx context.Context, rawKey str
 			if pg.Links.WebUI != "" {
 				ext = joinWikiURL(cl.SiteURL, pg.Links.WebUI)
 			}
-			upsertDoc(pg.ID, pg.Title, ext, "design", 100+planRank(pg.Title, issue))
+			upsertDoc(pg.ID, pg.Title, ext, "design", "search", 100+planRank(pg.Title, issue))
 		}
 	}
 	if len(docsByID) > 0 {
@@ -871,7 +887,9 @@ func (s *jiraWorkspaceSession) applyIssueDetail(detail *wsIssueDetail, expectedS
 		s.commentDraft = ""
 		s.worklogTime = ""
 		s.worklogComment = ""
+		s.moreActionsOpen = false
 		s.pendingTransition = nil
+		s.rowTransition = nil
 		s.childFilter = "all"
 		s.showAllDocs = false
 	}
@@ -985,7 +1003,10 @@ func (s *jiraWorkspaceSession) snapshotViewModel() (wsViewModel, uint64, wsNativ
 		commentDraft:      s.commentDraft,
 		worklogTime:       s.worklogTime,
 		worklogComment:    s.worklogComment,
+		moreActionsOpen:   s.moreActionsOpen,
 		pendingTransition: s.pendingTransition.clone(),
+		delayedTransition: s.delayedTransition.clone(),
+		rowTransition:     s.rowTransition.clone(),
 	}
 	return vm, s.stateSeq, drafts
 }
@@ -1066,7 +1087,10 @@ type wsNativeDrafts struct {
 	commentDraft      string
 	worklogTime       string
 	worklogComment    string
+	moreActionsOpen   bool
 	pendingTransition *wsPendingTransition
+	delayedTransition *wsDelayedTransition
+	rowTransition     *wsRowTransitionMenu
 }
 
 func jiraNativeTone(t string) string {
@@ -1364,7 +1388,7 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 			}
 		}
 		if iss.Parent != nil {
-			pLabel := "↑ 返回父任务：" + iss.Parent.Key
+			pLabel := "‹ " + iss.Parent.Key
 			if iss.Parent.Summary != "" {
 				pLabel += " · " + truncateRunes(iss.Parent.Summary, 48)
 			}
@@ -1392,89 +1416,117 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 			})
 		}
 
-		// Metadata subtitle and badges
+		// Slimmed header: concise subtitle metadata + single action row (status dropdown,
+		// dynamic primary/secondary AI action, collapsible more row).
 		metaParts := []string{iss.IssueType}
 		if iss.Assignee != "" {
 			metaParts = append(metaParts, "经办人 "+iss.Assignee)
 		}
-		if iss.Reporter != "" {
-			metaParts = append(metaParts, "报告人 "+iss.Reporter)
+		if iss.Priority != "" {
+			metaParts = append(metaParts, iss.Priority)
+		}
+		if iss.Remaining != "" {
+			metaParts = append(metaParts, "余 "+iss.Remaining)
+		}
+		urgentDeadline := iss.Deadline != "" && (iss.DeadlineTone == "error" || iss.DeadlineTone == "warn")
+		if iss.Deadline != "" && !urgentDeadline {
+			metaParts = append(metaParts, iss.Deadline)
 		}
 		if iss.Sprint != "" {
-			metaParts = append(metaParts, "迭代 "+iss.Sprint)
+			metaParts = append(metaParts, iss.Sprint)
 		}
 		if iss.Updated != "" {
 			metaParts = append(metaParts, "更新 "+iss.Updated)
 		}
-		badgeChildren := []godeplugin.Node{
-			{ID: "badge_status", Type: "badge", Props: godeplugin.NodeProps{Text: truncateUTF8Bytes(cmp.Or(iss.Status, "未知"), 64), Tone: cmp.Or(jiraNativeTone(iss.StatusTone), "accent")}},
+
+		actionRowChildren := make([]godeplugin.Node, 0, 7)
+		currentStatusLabel := cmp.Or(iss.Status, "未知")
+		if d.delayedTransition != nil && strings.EqualFold(d.delayedTransition.IssueKey, iss.Key) {
+			currentStatusLabel = d.delayedTransition.ToName + " (待提交)"
 		}
-		if iss.Priority != "" {
-			badgeChildren = append(badgeChildren, godeplugin.Node{
-				ID: "badge_priority", Type: "badge", Props: godeplugin.NodeProps{Text: truncateUTF8Bytes("优先级 "+iss.Priority, 64), Tone: jiraNativeTone(iss.PriorityTone)},
+		if len(iss.Transitions) > 0 {
+			statusOpts := make([]godeplugin.Option, 0, len(iss.Transitions)+1)
+			statusOpts = append(statusOpts, godeplugin.Option{
+				ID:    wsTransitionCurrentID,
+				Title: currentStatusLabel,
 			})
-		}
-		if iss.Deadline != "" {
-			badgeChildren = append(badgeChildren, godeplugin.Node{
-				ID: "badge_deadline", Type: "badge", Props: godeplugin.NodeProps{Text: truncateUTF8Bytes(iss.Deadline, 64), Tone: jiraNativeTone(iss.DeadlineTone)},
-			})
-		}
-		if iss.Remaining != "" {
-			badgeChildren = append(badgeChildren, godeplugin.Node{
-				ID: "badge_remaining", Type: "badge", Props: godeplugin.NodeProps{Text: truncateUTF8Bytes("余 "+iss.Remaining, 64), Tone: "muted"},
-			})
-		}
-		shownLabels := 0
-		for _, lbl := range iss.Labels {
-			trimmed := strings.TrimSpace(lbl)
-			if trimmed == "" {
-				continue
+			for i, tr := range iss.Transitions {
+				if i >= 12 {
+					break
+				}
+				statusOpts = append(statusOpts, godeplugin.Option{
+					ID:    "tr:" + tr.ID,
+					Title: formatTransitionOptionTitle(tr),
+				})
 			}
-			if shownLabels >= 5 {
-				break
-			}
-			badgeChildren = append(badgeChildren, godeplugin.Node{
-				ID: fmt.Sprintf("badge_lbl_%d", shownLabels), Type: "badge", Props: godeplugin.NodeProps{Text: truncateUTF8Bytes(trimmed, 64), Tone: "muted"},
+			actionRowChildren = append(actionRowChildren, godeplugin.Node{
+				ID:   "status_select",
+				Type: "select",
+				Props: godeplugin.NodeProps{
+					Value:    wsTransitionCurrentID,
+					Options:  statusOpts,
+					Disabled: vm.Mutating,
+					Grow:     1,
+				},
+				Events: []string{"change"},
 			})
-			shownLabels++
+		} else {
+			actionRowChildren = append(actionRowChildren, godeplugin.Node{
+				ID:    "badge_status",
+				Type:  "badge",
+				Props: godeplugin.NodeProps{Text: truncateUTF8Bytes(currentStatusLabel, 64), Tone: cmp.Or(jiraNativeTone(iss.StatusTone), "accent")},
+			})
+		}
+
+		if hasFormalDesignDoc(iss.LinkedDocs) {
+			actionRowChildren = append(actionRowChildren,
+				godeplugin.Node{ID: "act_run_task", Type: "button", Props: godeplugin.NodeProps{Text: "▶ 一键执行任务", Tone: "accent"}, Events: []string{"activate"}},
+				godeplugin.Node{ID: "act_send_to_ai", Type: "button", Props: godeplugin.NodeProps{Text: "核对方案"}, Events: []string{"activate"}},
+			)
+		} else {
+			actionRowChildren = append(actionRowChildren,
+				godeplugin.Node{ID: "act_send_to_ai", Type: "button", Props: godeplugin.NodeProps{Text: "讨论方案", Tone: "accent"}, Events: []string{"activate"}},
+				godeplugin.Node{ID: "act_run_task", Type: "button", Props: godeplugin.NodeProps{Text: "▶ 直接执行"}, Events: []string{"activate"}},
+			)
+		}
+
+		moreLabel := "··· 更多"
+		if d.moreActionsOpen {
+			moreLabel = "收起更多"
+		}
+		actionRowChildren = append(actionRowChildren,
+			godeplugin.Node{ID: "toggle_more_actions", Type: "button", Props: godeplugin.NodeProps{Text: moreLabel}, Events: []string{"activate"}},
+		)
+		if urgentDeadline {
+			actionRowChildren = append(actionRowChildren, godeplugin.Node{
+				ID:    "badge_deadline",
+				Type:  "badge",
+				Props: godeplugin.NodeProps{Text: truncateUTF8Bytes(iss.Deadline, 64), Tone: jiraNativeTone(iss.DeadlineTone)},
+			})
+		}
+		if len(iss.Transitions) > 0 {
+			// Keep status_select compact instead of stretching across the entire card width.
+			actionRowChildren = append(actionRowChildren, godeplugin.Node{
+				ID:    "header_action_spacer",
+				Type:  "text",
+				Props: godeplugin.NodeProps{Text: "", Grow: 6},
+			})
 		}
 
 		headerCardChildren := []godeplugin.Node{
-			{ID: "badge_row", Type: "row", Props: godeplugin.NodeProps{Gap: 6}, Children: badgeChildren},
-			{
-				ID:    "action_row",
+			{ID: "action_row", Type: "row", Props: godeplugin.NodeProps{Gap: 6}, Children: actionRowChildren},
+		}
+		if d.moreActionsOpen {
+			headerCardChildren = append(headerCardChildren, godeplugin.Node{
+				ID:    "more_actions_row",
 				Type:  "row",
 				Props: godeplugin.NodeProps{Gap: 6},
 				Children: []godeplugin.Node{
-					{ID: "act_run_task", Type: "button", Props: godeplugin.NodeProps{Text: "▶ 一键执行任务", Tone: "accent"}, Events: []string{"activate"}},
-					{ID: "act_send_to_ai", Type: "button", Props: godeplugin.NodeProps{Text: "发送到 AI"}, Events: []string{"activate"}},
 					{ID: "act_workload", Type: "button", Props: godeplugin.NodeProps{Text: "查看排期"}, Events: []string{"activate"}},
 					{ID: "act_copy_branch", Type: "button", Props: godeplugin.NodeProps{Text: "复制分支名"}, Events: []string{"activate"}},
+					{ID: "act_goto_worklog", Type: "button", Props: godeplugin.NodeProps{Text: "登记工时…"}, Events: []string{"activate"}},
+					{ID: "act_goto_comment", Type: "button", Props: godeplugin.NodeProps{Text: "添加评论…"}, Events: []string{"activate"}},
 				},
-			},
-		}
-		if len(iss.Transitions) > 0 {
-			trBtns := make([]godeplugin.Node, 0, len(iss.Transitions)+1)
-			trBtns = append(trBtns, godeplugin.Node{
-				ID: "tr_label", Type: "badge", Props: godeplugin.NodeProps{Text: "流转状态", Tone: "muted"},
-			})
-			for i, tr := range iss.Transitions {
-				if i >= 6 {
-					break
-				}
-				lbl := cmp.Or(strings.TrimSpace(tr.Name), strings.TrimSpace(tr.ToName), tr.ID)
-				if tr.ToName != "" && !strings.EqualFold(tr.ToName, tr.Name) {
-					lbl = tr.Name + " → " + tr.ToName
-				}
-				if tr.NeedsFields {
-					lbl += "…"
-				}
-				trBtns = append(trBtns, godeplugin.Node{
-					ID: "tr:" + tr.ID, Type: "button", Props: godeplugin.NodeProps{Text: lbl, Disabled: vm.Mutating}, Events: []string{"activate"},
-				})
-			}
-			headerCardChildren = append(headerCardChildren, godeplugin.Node{
-				ID: "tr_row", Type: "row", Props: godeplugin.NodeProps{Gap: 6}, Children: trBtns,
 			})
 		}
 		rightChildren = append(rightChildren, godeplugin.Node{
@@ -1483,9 +1535,9 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 			Props:    godeplugin.NodeProps{Card: &godeplugin.CardProps{Title: truncateUTF8Bytes(iss.Key+" · "+iss.Summary, 512), Subtitle: truncateUTF8Bytes(strings.Join(metaParts, " · "), 512)}},
 			Children: headerCardChildren,
 		})
-		if d.pendingTransition != nil && strings.EqualFold(d.pendingTransition.IssueKey, iss.Key) {
-			rightChildren = append(rightChildren, renderInlineTransitionCardBusy(d.pendingTransition, vm.Mutating))
-		}
+		headerInsertIdx := len(rightChildren)
+		renderedDelayedInline := false
+		renderedPendingInline := false
 
 		// Detail section switcher tabs
 		overviewLabel := "详情"
@@ -1641,6 +1693,31 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 			descChildren := []godeplugin.Node{
 				{ID: "issue_desc_md", Type: "markdown", Props: godeplugin.NodeProps{Markdown: &godeplugin.MarkdownProps{Text: truncateRunes(descText, 12000)}}},
 			}
+			if len(iss.Labels) > 0 {
+				labelNodes := make([]godeplugin.Node, 0, min(len(iss.Labels), 6))
+				for _, lbl := range iss.Labels {
+					lbl = strings.TrimSpace(lbl)
+					if lbl == "" {
+						continue
+					}
+					if len(labelNodes) >= 6 {
+						break
+					}
+					labelNodes = append(labelNodes, godeplugin.Node{
+						ID:    fmt.Sprintf("issue_lbl_%d", len(labelNodes)),
+						Type:  "badge",
+						Props: godeplugin.NodeProps{Text: truncateUTF8Bytes("#"+lbl, 64), Tone: "muted"},
+					})
+				}
+				if len(labelNodes) > 0 {
+					descChildren = append(descChildren, godeplugin.Node{
+						ID:       "labels_row",
+						Type:     "row",
+						Props:    godeplugin.NodeProps{Gap: 6},
+						Children: labelNodes,
+					})
+				}
+			}
 			if len(iss.LinkedDocs) > 0 {
 				descChildren = append(descChildren, godeplugin.Node{
 					ID:    "linked_docs_div",
@@ -1657,9 +1734,19 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 				for i, doc := range iss.LinkedDocs[:visibleLimit] {
 					tagText := "关联 Confluence"
 					tagTone := "muted"
-					if doc.Kind == "design" {
+					switch {
+					case doc.Kind == "design" && doc.Source == "search":
+						tagText = "技术方案 · 自动匹配"
+						tagTone = "accent"
+					case doc.Kind == "design" && doc.Source == "parent_remote":
+						tagText = "技术方案 · 父单"
+						tagTone = "accent"
+					case doc.Kind == "design":
 						tagText = "技术方案"
 						tagTone = "accent"
+					case doc.Source == "parent_remote":
+						tagText = "父单 Confluence"
+						tagTone = "muted"
 					}
 					descChildren = append(descChildren, godeplugin.Node{
 						ID:    fmt.Sprintf("linked_doc_row_%d", i),
@@ -1716,22 +1803,18 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 							ID: "children_filter_empty", Type: "text", Props: godeplugin.NodeProps{Text: "当前筛选条件下暂无子任务。", Tone: "muted"},
 						})
 					} else {
-						kidItems := make([]godeplugin.ListItem, 0, len(filteredKids))
-						for _, ch := range filteredKids {
-							kidItems = append(kidItems, godeplugin.ListItem{
-								ID:       "kid:" + ch.Key,
-								Title:    truncateRunes(ch.Key+" · "+ch.Summary, 72),
-								Subtitle: truncateRunes(formatIssueMetaLine(ch), 72),
-								Badge:    ch.Status,
-								Tone:     jiraNativeTone(ch.StatusTone),
-							})
+						var childDelayed *wsDelayedTransition
+						if !renderedDelayedInline {
+							childDelayed = d.delayedTransition
 						}
-						subCardChildren = append(subCardChildren, godeplugin.Node{
-							ID:     "children_list",
-							Type:   "list",
-							Props:  godeplugin.NodeProps{List: &godeplugin.ListProps{Items: kidItems}},
-							Events: []string{"list.select", "list.activate"},
-						})
+						var childPending *wsPendingTransition
+						if !renderedPendingInline {
+							childPending = d.pendingTransition
+						}
+						kidNodes, didDelayed, didPending := buildSubIssueActionRows("kid", filteredKids, iss.Key, childDelayed, childPending, d.rowTransition, vm.Mutating)
+						renderedDelayedInline = renderedDelayedInline || didDelayed
+						renderedPendingInline = renderedPendingInline || didPending
+						subCardChildren = append(subCardChildren, kidNodes...)
 					}
 				} else {
 					subCardChildren = append(subCardChildren, godeplugin.Node{
@@ -1776,27 +1859,18 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 						ID: "siblings_filter_empty", Type: "text", Props: godeplugin.NodeProps{Text: "当前筛选条件下暂无同级子任务。", Tone: "muted"},
 					})
 				} else {
-					sibItems := make([]godeplugin.ListItem, 0, len(displaySibs))
-					selectedSib := ""
-					for _, sib := range displaySibs {
-						sid := "sib:" + sib.Key
-						sibItems = append(sibItems, godeplugin.ListItem{
-							ID:       sid,
-							Title:    truncateRunes(sib.Key+" · "+sib.Summary, 72),
-							Subtitle: truncateRunes(formatIssueMetaLine(sib), 72),
-							Badge:    sib.Status,
-							Tone:     jiraNativeTone(sib.StatusTone),
-						})
-						if strings.EqualFold(sib.Key, iss.Key) {
-							selectedSib = sid
-						}
+					var sibDelayed *wsDelayedTransition
+					if !renderedDelayedInline {
+						sibDelayed = d.delayedTransition
 					}
-					sibCardChildren = append(sibCardChildren, godeplugin.Node{
-						ID:     "siblings_list",
-						Type:   "list",
-						Props:  godeplugin.NodeProps{List: &godeplugin.ListProps{Items: sibItems, Selected: selectedSib}},
-						Events: []string{"list.select", "list.activate"},
-					})
+					var sibPending *wsPendingTransition
+					if !renderedPendingInline {
+						sibPending = d.pendingTransition
+					}
+					sibNodes, didDelayed, didPending := buildSubIssueActionRows("sib", displaySibs, iss.Key, sibDelayed, sibPending, d.rowTransition, vm.Mutating)
+					renderedDelayedInline = renderedDelayedInline || didDelayed
+					renderedPendingInline = renderedPendingInline || didPending
+					sibCardChildren = append(sibCardChildren, sibNodes...)
 				}
 				if !hasChildrenCard && iss.Parent != nil && iss.Parent.Key != "" {
 					sibCardChildren = append(sibCardChildren,
@@ -1820,6 +1894,18 @@ func (s *jiraWorkspaceSession) nativeWidgetsView(vm wsViewModel, d wsNativeDraft
 					Children: sibCardChildren,
 				})
 			}
+		}
+
+		// Render active-issue (or fallback) delayed undo bar and required-field form right below issue_header.
+		var headerOverlays []godeplugin.Node
+		if d.delayedTransition != nil && !renderedDelayedInline {
+			headerOverlays = append(headerOverlays, renderDelayedTransitionBar(d.delayedTransition, vm.Mutating))
+		}
+		if d.pendingTransition != nil && !renderedPendingInline {
+			headerOverlays = append(headerOverlays, renderInlineTransitionCardBusy(d.pendingTransition, vm.Mutating))
+		}
+		if len(headerOverlays) > 0 {
+			rightChildren = slices.Insert(rightChildren, headerInsertIdx, headerOverlays...)
 		}
 	}
 
@@ -2050,6 +2136,111 @@ func (s *jiraWorkspaceSession) handleNativeEvent(ctx context.Context, req godepl
 			})
 		}
 		return true, nil
+
+	case req.NodeID == "toggle_more_actions" && req.Type == "activate":
+		s.mu.Lock()
+		s.moreActionsOpen = !s.moreActionsOpen
+		s.markViewsDirtyLocked()
+		s.mu.Unlock()
+		return true, nil
+
+	case req.NodeID == "act_goto_worklog" && req.Type == "activate":
+		s.mu.Lock()
+		s.detailTab = "worklog"
+		s.moreActionsOpen = false
+		s.notice = ""
+		s.markViewsDirtyLocked()
+		s.mu.Unlock()
+		return true, nil
+
+	case req.NodeID == "act_goto_comment" && req.Type == "activate":
+		s.mu.Lock()
+		s.detailTab = "comments"
+		s.moreActionsOpen = false
+		s.notice = ""
+		s.markViewsDirtyLocked()
+		s.mu.Unlock()
+		return true, nil
+
+	case req.NodeID == "status_select" && req.Type == "change":
+		if json.Unmarshal(req.Payload, &strVal) == nil {
+			val := strings.TrimSpace(strVal.Value)
+			if val == "" || val == wsTransitionCurrentID {
+				return false, nil
+			}
+			tid := strings.TrimPrefix(val, "tr:")
+			s.mu.Lock()
+			key := s.activeKey
+			var matched wsTransitionOption
+			found := false
+			if s.activeIssue != nil {
+				for _, opt := range s.activeIssue.Transitions {
+					if opt.ID == tid {
+						matched = opt
+						found = true
+						break
+					}
+				}
+			}
+			s.mu.Unlock()
+			if key == "" || tid == "" {
+				return false, nil
+			}
+			if !found {
+				matched = wsTransitionOption{ID: tid, Name: tid, ToName: tid}
+			}
+			s.scheduleDelayedTransition(ctx, key, matched)
+			return true, nil
+		}
+		return false, nil
+
+	case req.NodeID == "tr_undo" && req.Type == "activate":
+		s.cancelDelayedTransition()
+		return true, nil
+
+	case req.NodeID == "tr_commit_now" && req.Type == "activate":
+		s.commitDelayedTransitionNow(ctx)
+		return true, nil
+
+	case (req.NodeID == "row_tr_close" || req.NodeID == "kid_tr_close" || req.NodeID == "sib_tr_close") && req.Type == "activate":
+		s.mu.Lock()
+		s.rowTransition = nil
+		s.markViewsDirtyLocked()
+		s.mu.Unlock()
+		return true, nil
+
+	case (strings.HasPrefix(req.NodeID, "kid_tr_pick:") || strings.HasPrefix(req.NodeID, "sib_tr_pick:")) && req.Type == "activate":
+		_, key, _ := strings.Cut(req.NodeID, ":")
+		s.openRowTransitionPicker(ctx, key)
+		return true, nil
+
+	case (strings.HasPrefix(req.NodeID, "kid_tr:") || strings.HasPrefix(req.NodeID, "sib_tr:")) && req.Type == "activate":
+		parts := strings.SplitN(req.NodeID, ":", 3)
+		if len(parts) == 3 {
+			key := strings.ToUpper(strings.TrimSpace(parts[1]))
+			tid := strings.TrimSpace(parts[2])
+			var matched wsTransitionOption
+			found := false
+			s.mu.Lock()
+			if s.rowTransition != nil && strings.EqualFold(s.rowTransition.IssueKey, key) {
+				for _, opt := range s.rowTransition.Options {
+					if opt.ID == tid {
+						matched = opt
+						found = true
+						break
+					}
+				}
+			}
+			s.rowTransition = nil
+			s.markViewsDirtyLocked()
+			s.mu.Unlock()
+			if !found {
+				matched = wsTransitionOption{ID: tid, Name: tid, ToName: tid}
+			}
+			s.scheduleDelayedTransition(ctx, key, matched)
+			return true, nil
+		}
+		return false, nil
 
 	case req.NodeID == "act_run_task" && req.Type == "activate":
 		s.mu.Lock()
@@ -2512,22 +2703,16 @@ func (s *jiraWorkspaceSession) handleWebMessage(ctx context.Context, msg wsMessa
 			s.setError("请选择有效的目标状态")
 			return
 		}
-		s.runAsyncOrSync(ctx, "正在变更 "+key+" 状态…", false, true, func(runCtx context.Context, _ uint64) {
-			openedForm, err := s.beginTransition(runCtx, cl, key, tid)
-			if err != nil {
-				s.setError("状态变更失败：" + err.Error())
-				return
-			}
-			if openedForm {
-				if s.renderer == "webview" {
-					s.cancelPendingTransition()
-					s.setError("该状态变更需补充必填项，请切换至原生工作台或在工单详情页点击「变更状态」完成")
-				}
-				return
-			}
-			s.refreshAfterMutationParallel(runCtx, key)
-			s.setNotice(key+" 状态已更新", "ok")
-		})
+		s.commitTransitionAsync(ctx, key, tid, false)
+
+	case "transition_immediate":
+		key := strings.ToUpper(strings.TrimSpace(msg.Key))
+		tid := strings.TrimSpace(msg.TransitionID)
+		if !jiraKeyExactRe.MatchString(key) || tid == "" {
+			s.setError("请选择有效的目标状态")
+			return
+		}
+		s.commitTransitionAsync(ctx, key, tid, false)
 
 	case "transition_confirm":
 		s.runAsyncOrSync(ctx, "正在提交状态变更…", false, true, func(runCtx context.Context, _ uint64) {

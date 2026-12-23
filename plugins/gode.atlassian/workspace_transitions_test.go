@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/banmashushu/gode-plugins/pkg/godeplugin"
 )
@@ -454,5 +458,328 @@ func TestRenderInlineTransitionCardValidationAndEvents(t *testing.T) {
 	}
 	if !slices.Equal(btnIDs, []string{"tr_confirm", "tr_cancel"}) {
 		t.Fatalf("unexpected action button IDs: %v", btnIDs)
+	}
+}
+
+func TestDelayedTransitionUndoCommitReplaceAndClose(t *testing.T) {
+	var mu sync.Mutex
+	var posted []string
+	currentStatus := "待办"
+
+	p := sidebarPlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/rest/api/3/myself":
+			io.WriteString(w, `{"accountId":"acc-1","displayName":"张三"}`)
+		case r.URL.Path == "/rest/api/3/search/jql":
+			io.WriteString(w, `{"issues":[{"key":"YAAS-101","fields":{"summary":"字段核对","issuetype":{"name":"Sub-task","subtask":true},"status":{"name":"待办","statusCategory":{"key":"new"}}}}],"isLast":true}`)
+		case r.URL.Path == "/rest/api/3/issue/YAAS-101":
+			mu.Lock()
+			st := currentStatus
+			mu.Unlock()
+			io.WriteString(w, `{"key":"YAAS-101","fields":{"summary":"字段核对","issuetype":{"name":"Sub-task","subtask":true},"status":{"name":"`+st+`","statusCategory":{"key":"new"}}}}`)
+		case r.URL.Path == "/rest/api/3/issue/YAAS-101/transitions" && r.Method == http.MethodGet:
+			io.WriteString(w, `{"transitions":[{"id":"21","name":"开始工作","to":{"name":"正在进行","statusCategory":{"key":"indeterminate"}}},{"id":"22","name":"挂起","to":{"name":"已挂起","statusCategory":{"key":"new"}}}]}`)
+		case r.URL.Path == "/rest/api/3/issue/YAAS-101/transitions" && r.Method == http.MethodPost:
+			var body struct {
+				Transition struct {
+					ID string `json:"id"`
+				} `json:"transition"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			posted = append(posted, body.Transition.ID)
+			if body.Transition.ID == "21" {
+				currentStatus = "正在进行"
+			} else if body.Transition.ID == "22" {
+				currentStatus = "已挂起"
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/rest/api/3/issue/YAAS-101/remotelink":
+			io.WriteString(w, `[]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}, nil)
+
+	p.SetServer(godeplugin.NewServer(io.Discard, p))
+	p.mu.Lock()
+	p.hasEvents = true
+	p.mu.Unlock()
+	caps := godeplugin.CapabilityList{godeplugin.CapabilityNative, godeplugin.CapabilityWidgets, godeplugin.CapabilityEvents}
+	sessIface, _, err := p.Open(context.Background(), godeplugin.OpenRequest{
+		SessionID:          "delay-1",
+		ProviderID:         jiraWorkspacePanelID,
+		Mode:               "panel",
+		Renderer:           "native",
+		RenderCapabilities: &caps,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	sess := sessIface.(*jiraWorkspaceSession)
+	sess.mu.Lock()
+	sess.transitionDelay = 160 * time.Millisecond
+	sess.transitionTick = 40 * time.Millisecond
+	sess.mu.Unlock()
+	// Wait for initial async load to settle.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sess.mu.Lock()
+		ready := sess.activeIssue != nil && len(sess.activeIssue.Transitions) == 2
+		sess.mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	readValidView := func() godeplugin.ViewResult {
+		t.Helper()
+		vr, err := sess.View(context.Background(), godeplugin.ViewRequest{SessionID: "delay-1", ViewID: "main"})
+		if err != nil {
+			t.Fatalf("View: %v", err)
+		}
+		if err := godeplugin.ValidateViewWithCapabilities(vr, []string{godeplugin.CapabilityNative, godeplugin.CapabilityWidgets, godeplugin.CapabilityEvents}); err != nil {
+			t.Fatalf("ValidateViewWithCapabilities: %v", err)
+		}
+		return vr
+	}
+	getPosted := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(posted)
+	}
+
+	// 1. Selecting status schedules delayed transition; zero POSTs sent yet.
+	if _, err := sess.Event(context.Background(), godeplugin.EventRequest{
+		SessionID: "delay-1", ViewID: "main", OpID: "op-sel-21", NodeID: "status_select", Type: "change",
+		Payload: json.RawMessage(`{"value":"tr:21"}`),
+	}); err != nil {
+		t.Fatalf("status_select tr:21: %v", err)
+	}
+	vr := readValidView()
+	if findWidgetNode(vr.Root, "pending_commit_bar") == nil || findWidgetNode(vr.Root, "tr_undo") == nil || findWidgetNode(vr.Root, "tr_commit_now") == nil {
+		t.Fatalf("expected pending_commit_bar with undo/commit buttons")
+	}
+	if len(getPosted()) != 0 {
+		t.Fatalf("expected 0 POSTs during grace window, got %v", getPosted())
+	}
+
+	// 2. Clicking undo cancels timer; waiting past delay sends zero POSTs.
+	if _, err := sess.Event(context.Background(), godeplugin.EventRequest{
+		SessionID: "delay-1", ViewID: "main", OpID: "op-undo", NodeID: "tr_undo", Type: "activate",
+	}); err != nil {
+		t.Fatalf("tr_undo: %v", err)
+	}
+	vr = readValidView()
+	if findWidgetNode(vr.Root, "pending_commit_bar") != nil {
+		t.Fatal("expected pending_commit_bar cleared after undo")
+	}
+	time.Sleep(240 * time.Millisecond)
+	if len(getPosted()) != 0 {
+		t.Fatalf("expected 0 POSTs after undo, got %v", getPosted())
+	}
+
+	// 3. Selecting tr:21 then immediately tr:22 replaces pending transition; only tr:22 commits on expiry.
+	_, _ = sess.Event(context.Background(), godeplugin.EventRequest{
+		SessionID: "delay-1", ViewID: "main", OpID: "op-sel-21b", NodeID: "status_select", Type: "change",
+		Payload: json.RawMessage(`{"value":"tr:21"}`),
+	})
+	_, _ = sess.Event(context.Background(), godeplugin.EventRequest{
+		SessionID: "delay-1", ViewID: "main", OpID: "op-sel-22", NodeID: "status_select", Type: "change",
+		Payload: json.RawMessage(`{"value":"tr:22"}`),
+	})
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sess.mu.Lock()
+		idle := !sess.mutating && sess.delayedTransition == nil
+		sess.mu.Unlock()
+		if len(getPosted()) >= 1 && idle {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := getPosted(); !slices.Equal(got, []string{"22"}) {
+		t.Fatalf("expected only replacement transition 22 committed, got %v", got)
+	}
+
+	// 4. Selecting tr:21 and clicking tr_commit_now commits immediately.
+	_, _ = sess.Event(context.Background(), godeplugin.EventRequest{
+		SessionID: "delay-1", ViewID: "main", OpID: "op-sel-21c", NodeID: "status_select", Type: "change",
+		Payload: json.RawMessage(`{"value":"tr:21"}`),
+	})
+	_, _ = sess.Event(context.Background(), godeplugin.EventRequest{
+		SessionID: "delay-1", ViewID: "main", OpID: "op-now", NodeID: "tr_commit_now", Type: "activate",
+	})
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(getPosted()) >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := getPosted(); !slices.Equal(got, []string{"22", "21"}) {
+		t.Fatalf("expected immediate commit 21, got %v", got)
+	}
+
+	// 5. Closing session cancels pending delayed transition without committing!
+	_, _ = sess.Event(context.Background(), godeplugin.EventRequest{
+		SessionID: "delay-1", ViewID: "main", OpID: "op-sel-close", NodeID: "status_select", Type: "change",
+		Payload: json.RawMessage(`{"value":"tr:22"}`),
+	})
+	_ = sess.Close(context.Background())
+	time.Sleep(240 * time.Millisecond)
+	if got := getPosted(); !slices.Equal(got, []string{"22", "21"}) {
+		t.Fatalf("expected Close() to discard pending delayed transition, got %v", got)
+	}
+}
+
+func TestSiblingInlineStatusTransitionAndRequiredFields(t *testing.T) {
+	var mu sync.Mutex
+	var postedKeys []string
+	var postedRes string
+	sib84Status := "待办"
+	sib85Status := "待办"
+
+	p := sidebarPlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/rest/api/3/myself":
+			io.WriteString(w, `{"accountId":"acc-1","displayName":"Chuan Zhang"}`)
+		case r.URL.Path == "/rest/api/3/search/jql":
+			q := r.URL.Query().Get("jql")
+			if bodyBytes, err := io.ReadAll(r.Body); err == nil && len(bodyBytes) > 0 {
+				q += " " + string(bodyBytes)
+			}
+			if strings.Contains(q, "parent =") || strings.Contains(q, "parent=") {
+				mu.Lock()
+				s84, s85 := sib84Status, sib85Status
+				mu.Unlock()
+				io.WriteString(w, `{"issues":[`+
+					`{"key":"YAAS-25083","fields":{"summary":"T0.2 核对","issuetype":{"name":"Sub-task","subtask":true},"status":{"name":"正在进行","statusCategory":{"key":"indeterminate"}},"assignee":{"accountId":"acc-1","displayName":"Chuan Zhang"}}},`+
+					`{"key":"YAAS-25084","fields":{"summary":"T0.3 上传","issuetype":{"name":"Sub-task","subtask":true},"status":{"name":"`+s84+`","statusCategory":{"key":"new"}},"assignee":{"accountId":"acc-1","displayName":"Chuan Zhang"}}},`+
+					`{"key":"YAAS-25085","fields":{"summary":"T1.2 Token","issuetype":{"name":"Sub-task","subtask":true},"status":{"name":"`+s85+`","statusCategory":{"key":"new"}},"assignee":{"accountId":"acc-1","displayName":"Chuan Zhang"}}}`+
+					`],"isLast":true}`)
+				return
+			}
+			io.WriteString(w, `{"issues":[{"key":"YAAS-25083","fields":{"summary":"T0.2 核对","issuetype":{"name":"Sub-task","subtask":true},"status":{"name":"正在进行","statusCategory":{"key":"indeterminate"}}}}],"isLast":true}`)
+		case r.URL.Path == "/rest/api/3/issue/YAAS-25083":
+			io.WriteString(w, `{"key":"YAAS-25083","fields":{"summary":"T0.2 核对","issuetype":{"name":"Sub-task","subtask":true},"parent":{"key":"YAAS-24526","fields":{"summary":"Stream 通知","issuetype":{"name":"Story"}}},"status":{"name":"正在进行","statusCategory":{"key":"indeterminate"}}}}`)
+		case r.URL.Path == "/rest/api/3/issue/YAAS-25085":
+			io.WriteString(w, `{"key":"YAAS-25085","fields":{"summary":"T1.2 Token","resolution":null}}`)
+		case r.URL.Path == "/rest/api/3/issue/YAAS-25083/remotelink", r.URL.Path == "/rest/api/3/issue/YAAS-24526/remotelink":
+			io.WriteString(w, `[]`)
+		case r.URL.Path == "/rest/api/3/issue/YAAS-25083/transitions":
+			io.WriteString(w, `{"transitions":[]}`)
+		case r.URL.Path == "/rest/api/3/issue/YAAS-25084/transitions" && r.Method == http.MethodGet:
+			io.WriteString(w, `{"transitions":[{"id":"21","name":"开始工作","to":{"name":"正在进行","statusCategory":{"key":"indeterminate"}}}]}`)
+		case r.URL.Path == "/rest/api/3/issue/YAAS-25084/transitions" && r.Method == http.MethodPost:
+			mu.Lock()
+			postedKeys = append(postedKeys, "YAAS-25084")
+			sib84Status = "正在进行"
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/rest/api/3/issue/YAAS-25085/transitions" && r.Method == http.MethodGet:
+			io.WriteString(w, `{"transitions":[{"id":"31","name":"完成","to":{"name":"已完成","statusCategory":{"key":"done"}},"fields":{"resolution":{"name":"解决方案","required":true,"schema":{"type":"resolution"},"allowedValues":[{"id":"10000","name":"Done"}]}}}]}`)
+		case r.URL.Path == "/rest/api/3/issue/YAAS-25085/transitions" && r.Method == http.MethodPost:
+			var body struct {
+				Fields struct {
+					Resolution struct {
+						ID string `json:"id"`
+					} `json:"resolution"`
+				} `json:"fields"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			postedKeys = append(postedKeys, "YAAS-25085")
+			postedRes = body.Fields.Resolution.ID
+			sib85Status = "已完成"
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/wiki/rest/api/search":
+			io.WriteString(w, `{"results":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}, nil)
+
+	caps := godeplugin.CapabilityList{godeplugin.CapabilityNative, godeplugin.CapabilityWidgets}
+	sessIface, _, err := p.Open(context.Background(), godeplugin.OpenRequest{
+		SessionID:          "sib-tr-1",
+		ProviderID:         jiraWorkspacePanelID,
+		Mode:               "panel",
+		Renderer:           "native",
+		RenderCapabilities: &caps,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	sess := sessIface.(*jiraWorkspaceSession)
+	defer sess.Close(context.Background())
+
+	readValid := func() godeplugin.ViewResult {
+		t.Helper()
+		vr, err := sess.View(context.Background(), godeplugin.ViewRequest{SessionID: "sib-tr-1", ViewID: "main"})
+		if err != nil {
+			t.Fatalf("View: %v", err)
+		}
+		if err := godeplugin.ValidateViewWithCapabilities(vr, []string{godeplugin.CapabilityNative, godeplugin.CapabilityWidgets}); err != nil {
+			t.Fatalf("ValidateViewWithCapabilities: %v", err)
+		}
+		return vr
+	}
+
+	// 1. Open inline transition picker on sibling YAAS-25084 and execute simple transition.
+	vr := readValid()
+	if findWidgetNode(vr.Root, "sib_tr_pick:YAAS-25084") == nil {
+		t.Fatal("expected sib_tr_pick:YAAS-25084 button in siblings card")
+	}
+	if _, err := sess.Event(context.Background(), godeplugin.EventRequest{
+		SessionID: "sib-tr-1", ViewID: "main", OpID: "op-pick-84", NodeID: "sib_tr_pick:YAAS-25084", Type: "activate",
+	}); err != nil {
+		t.Fatalf("pick YAAS-25084: %v", err)
+	}
+	vr = readValid()
+	if findWidgetNode(vr.Root, "sib_tr_bar:YAAS-25084") == nil || findWidgetNode(vr.Root, "sib_tr:YAAS-25084:21") == nil {
+		t.Fatal("expected inline sib_tr_bar:YAAS-25084 with option sib_tr:YAAS-25084:21")
+	}
+	if _, err := sess.Event(context.Background(), godeplugin.EventRequest{
+		SessionID: "sib-tr-1", ViewID: "main", OpID: "op-exec-84", NodeID: "sib_tr:YAAS-25084:21", Type: "activate",
+	}); err != nil {
+		t.Fatalf("exec YAAS-25084 transition: %v", err)
+	}
+	_ = readValid()
+
+	// 2. Open inline transition picker on sibling YAAS-25085 with required field -> opens tr_form_card -> submit.
+	if _, err := sess.Event(context.Background(), godeplugin.EventRequest{
+		SessionID: "sib-tr-1", ViewID: "main", OpID: "op-pick-85", NodeID: "sib_tr_pick:YAAS-25085", Type: "activate",
+	}); err != nil {
+		t.Fatalf("pick YAAS-25085: %v", err)
+	}
+	_ = readValid()
+	if _, err := sess.Event(context.Background(), godeplugin.EventRequest{
+		SessionID: "sib-tr-1", ViewID: "main", OpID: "op-exec-85", NodeID: "sib_tr:YAAS-25085:31", Type: "activate",
+	}); err != nil {
+		t.Fatalf("exec YAAS-25085 transition: %v", err)
+	}
+	vr = readValid()
+	if findWidgetNode(vr.Root, "tr_form_card") == nil || findWidgetNode(vr.Root, "tr_field:resolution") == nil {
+		t.Fatal("expected tr_form_card for required-field sibling transition")
+	}
+	_, _ = sess.Event(context.Background(), godeplugin.EventRequest{
+		SessionID: "sib-tr-1", ViewID: "main", OpID: "op-res-85", NodeID: "tr_field:resolution", Type: "change",
+		Payload: json.RawMessage(`{"value":"Done"}`),
+	})
+	_, _ = sess.Event(context.Background(), godeplugin.EventRequest{
+		SessionID: "sib-tr-1", ViewID: "main", OpID: "op-conf-85", NodeID: "tr_confirm", Type: "activate",
+	})
+	_ = readValid()
+
+	mu.Lock()
+	gotKeys := slices.Clone(postedKeys)
+	gotRes := postedRes
+	mu.Unlock()
+	if !slices.Equal(gotKeys, []string{"YAAS-25084", "YAAS-25085"}) || gotRes != "10000" {
+		t.Fatalf("unexpected sibling transitions: keys=%v resolution=%q", gotKeys, gotRes)
 	}
 }

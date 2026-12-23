@@ -8,16 +8,18 @@ import (
 )
 
 const (
-	jiraListFreshTTL   = 45 * time.Second
-	jiraListStaleTTL   = 5 * time.Minute
-	jiraDetailFreshTTL = 30 * time.Second
-	jiraDetailStaleTTL = 5 * time.Minute
-	jiraSummaryTTL     = 10 * time.Minute
-	workloadCacheTTL   = 45 * time.Second
-	maxCachedLists     = 32
-	maxCachedSummaries = 500
-	maxCachedDetails   = 100
-	maxCachedWorkloads = 12
+	jiraListFreshTTL     = 45 * time.Second
+	jiraListStaleTTL     = 5 * time.Minute
+	jiraDetailFreshTTL   = 30 * time.Second
+	jiraDetailStaleTTL   = 5 * time.Minute
+	jiraSummaryTTL       = 10 * time.Minute
+	workloadCacheTTL     = 45 * time.Second
+	maxCachedLists       = 32
+	maxCachedSummaries   = 500
+	maxCachedDetails     = 100
+	maxCachedWorkloads   = 12
+	maxCachedRemoteLinks = 100
+	remoteLinksCacheTTL  = 45 * time.Second
 )
 
 type cacheFreshness int
@@ -48,15 +50,70 @@ type cachedWorkload struct {
 	fetchedAt time.Time
 }
 
+type cachedRemoteLinks struct {
+	links     []JiraRemoteLink
+	fetchedAt time.Time
+}
+
 // jiraCache provides site-scoped L1/L2/L3 SWR caching shared across the Jira
 // sidebar, Workload views, and Jira Workspace panel sessions.
 type jiraCache struct {
-	mu        sync.RWMutex
-	me        JiraUser
-	lists     map[string]cachedJiraList
-	summaries map[string]cachedJiraSummary
-	details   map[string]cachedJiraDetail
-	workloads map[string]cachedWorkload
+	mu          sync.RWMutex
+	me          JiraUser
+	lists       map[string]cachedJiraList
+	summaries   map[string]cachedJiraSummary
+	details     map[string]cachedJiraDetail
+	workloads   map[string]cachedWorkload
+	remoteLinks map[string]cachedRemoteLinks
+}
+
+func (c *jiraCache) getRemoteLinks(key string, now time.Time) ([]JiraRemoteLink, bool) {
+	if c == nil {
+		return nil, false
+	}
+	k := strings.ToUpper(strings.TrimSpace(key))
+	if k == "" {
+		return nil, false
+	}
+	c.mu.RLock()
+	entry, ok := c.remoteLinks[k]
+	c.mu.RUnlock()
+	if !ok || now.Sub(entry.fetchedAt) > remoteLinksCacheTTL {
+		return nil, false
+	}
+	return slices.Clone(entry.links), true
+}
+
+func (c *jiraCache) putRemoteLinks(key string, links []JiraRemoteLink, now time.Time) {
+	if c == nil {
+		return
+	}
+	k := strings.ToUpper(strings.TrimSpace(key))
+	if k == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.remoteLinks == nil {
+		c.remoteLinks = make(map[string]cachedRemoteLinks)
+	}
+	c.remoteLinks[k] = cachedRemoteLinks{
+		links:     slices.Clone(links),
+		fetchedAt: now,
+	}
+	if len(c.remoteLinks) > maxCachedRemoteLinks {
+		var oldestKey string
+		var oldestTime time.Time
+		for rk, rv := range c.remoteLinks {
+			if oldestKey == "" || rv.fetchedAt.Before(oldestTime) {
+				oldestKey = rk
+				oldestTime = rv.fetchedAt
+			}
+		}
+		if oldestKey != "" {
+			delete(c.remoteLinks, oldestKey)
+		}
+	}
 }
 
 func (c *jiraCache) getMe() (JiraUser, bool) {
@@ -378,6 +435,7 @@ func (c *jiraCache) invalidateIssue(keys ...string) {
 		if k != "" {
 			delete(c.details, k)
 			delete(c.summaries, k)
+			delete(c.remoteLinks, k)
 		}
 	}
 	// Lists and workload schedules reflect statuses, estimates, and subtask counts.
@@ -395,6 +453,7 @@ func (c *jiraCache) invalidateAll() {
 	clear(c.details)
 	clear(c.summaries)
 	clear(c.workloads)
+	clear(c.remoteLinks)
 }
 
 func cloneWSIssueDetail(src *wsIssueDetail) *wsIssueDetail {

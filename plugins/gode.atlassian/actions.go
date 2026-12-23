@@ -80,11 +80,17 @@ func (p *AtlassianPlugin) ExecuteAction(ctx context.Context, params godeplugin.A
 		return godeplugin.ActionExecuteResult{OpenURL: rawURL}, nil
 	case "copy_branch":
 		parts := strings.SplitN(params.Payload, "|", 2)
-		key, title := parts[0], ""
+		key, title := strings.TrimSpace(parts[0]), ""
 		if len(parts) == 2 {
-			title = parts[1]
+			title = strings.TrimSpace(parts[1])
 		}
-		br := suggestBranch(key, title)
+		br, err := p.resolveCopyBranchName(ctx, key, title)
+		if err != nil {
+			return godeplugin.ActionExecuteResult{
+				Toast:     err.Error(),
+				ToastTone: "warn",
+			}, nil
+		}
 		return godeplugin.ActionExecuteResult{
 			CopyText:  br,
 			Toast:     "已复制分支名：" + br,
@@ -312,14 +318,56 @@ func (p *AtlassianPlugin) ExecuteAction(ctx context.Context, params godeplugin.A
 	}
 }
 
+const confluenceMaxRunes = 16000
+
+func formatIssueHeadline(key, docTitle string) string {
+	k := strings.ToUpper(strings.TrimSpace(key))
+	summary := trimPrefixKey(docTitle, k)
+	if summary == "" {
+		return k
+	}
+	if k == "" {
+		return summary
+	}
+	return k + " · " + summary
+}
+
+func formatConfluenceAttachmentContent(page godeplugin.DocumentView, pageID string) string {
+	body := page.MarkdownBody
+	truncated := len([]rune(body)) > confluenceMaxRunes
+	if truncated {
+		body = truncateRunes(body, confluenceMaxRunes)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "# %s\nURL: %s\n\n%s", page.Title, page.ExternalURL, body)
+	if truncated && strings.TrimSpace(pageID) != "" {
+		fmt.Fprintf(&b, "\n\n> [正文已截断至 %d 字。Confluence 页面 ID: %s；如需查看后续章节，请调用 confluence_get_page MCP 工具读取全文]", confluenceMaxRunes, strings.TrimSpace(pageID))
+	}
+	return b.String()
+}
+
+func hasFormalConfluencePlan(attachments []godeplugin.WorkflowAttachmentSpec) bool {
+	for _, att := range attachments {
+		if att.Kind != "confluence_doc" {
+			continue
+		}
+		title := strings.TrimSpace(strings.TrimPrefix(att.Label, "Confluence:"))
+		if title != "" && designTitle.MatchString(title) {
+			return true
+		}
+	}
+	return false
+}
+
 func workflowSpec(key string, doc godeplugin.DocumentView) *godeplugin.WorkflowLaunchSpec {
 	title := doc.Title
 	if title == "" {
 		title = key
 	}
+	headline := formatIssueHeadline(key, title)
 	return &godeplugin.WorkflowLaunchSpec{
 		Title: title, IssueKey: key, SuggestedBranch: suggestBranch(key, trimPrefixKey(title, key)),
-		Prompt:         fmt.Sprintf("请根据 Jira 工单 %s 和附带的资料完成实现与单元测试。先对照当前代码核实方案，若缺少正式方案，请在本次对话中先拟定临时技术方案，写明改动范围、边界和验证步骤。禁止写入 Confluence，禁止将草稿发布到工单或外部系统。完成后运行 go vet 和 go test。", key),
+		Prompt:         fmt.Sprintf("%s\n请根据 Jira 工单 %s 和附带的资料完成实现与单元测试。先对照当前代码核实方案，若缺少正式方案，请在本次对话中先拟定临时技术方案，写明改动范围、边界和验证步骤。禁止写入 Confluence，禁止将草稿发布到工单或外部系统。完成后运行 go vet 和 go test。", headline, key),
 		DefaultTestPkg: "./...", PostActionID: "post_workflow_summary",
 	}
 }
@@ -334,6 +382,9 @@ func (p *AtlassianPlugin) buildWorkflowLaunch(ctx context.Context, cl *CloudClie
 		return godeplugin.ActionExecuteResult{}, err
 	}
 	spec := workflowSpec(key, doc)
+	if br, err := p.resolveCopyBranchName(ctx, key, trimPrefixKey(doc.Title, key)); err == nil && br != "" {
+		spec.SuggestedBranch = br
+	}
 	spec.LinkedDocs = doc.LinkedItems
 	spec.Attachments = []godeplugin.WorkflowAttachmentSpec{{
 		Kind: "jira_issue", Label: doc.Title, URI: doc.URI, Content: formatIssueAttachment(doc), Selected: true,
@@ -367,7 +418,7 @@ func (p *AtlassianPlugin) buildWorkflowLaunch(ctx context.Context, cl *CloudClie
 			}
 			slots[idx] = godeplugin.WorkflowAttachmentSpec{
 				Kind: "confluence_doc", Label: "Confluence: " + page.Title, URI: page.URI,
-				Content: fmt.Sprintf("# %s\nURL: %s\n\n%s", page.Title, page.ExternalURL, truncateRunes(page.MarkdownBody, 16000)), Selected: true,
+				Content: formatConfluenceAttachmentContent(page, link.ID), Selected: true,
 			}
 		}()
 	}
@@ -376,6 +427,10 @@ func (p *AtlassianPlugin) buildWorkflowLaunch(ctx context.Context, cl *CloudClie
 		if att.Kind != "" {
 			spec.Attachments = append(spec.Attachments, att)
 		}
+	}
+	headline := formatIssueHeadline(key, doc.Title)
+	if hasFormalConfluencePlan(spec.Attachments) {
+		spec.Prompt = fmt.Sprintf("%s\n请依据附带的 Confluence 技术方案与 Jira 工单 %s 完成实现与单元测试。先对照当前代码核实改动位置与接口契约差异，禁止写入 Confluence 或将草稿发布到外部系统。完成后运行 go vet 和 go test。", headline, key)
 	}
 	out := godeplugin.ActionExecuteResult{OpenWorkflowDialog: spec}
 	if len(spec.Attachments)-1 < n {
@@ -393,10 +448,15 @@ func (p *AtlassianPlugin) buildJiraInvokeAI(ctx context.Context, cl *CloudClient
 	if err != nil || wf.OpenWorkflowDialog == nil {
 		return wf, err
 	}
+	headline := formatIssueHeadline(key, wf.OpenWorkflowDialog.Title)
+	prompt := fmt.Sprintf("%s\n请结合当前仓库代码与 Jira 工单 %s 先讨论实现方案、改动范围、边界与验证步骤，先不要修改代码，禁止写入 Confluence。", headline, key)
+	if hasFormalConfluencePlan(wf.OpenWorkflowDialog.Attachments) {
+		prompt = fmt.Sprintf("%s\n请对照当前仓库代码核对附带的 Confluence 技术方案（工单 %s），确认修改位置、接口与字段契约是否有出入、边界与风险，先不要修改代码，禁止写入 Confluence。", headline, key)
+	}
 	return godeplugin.ActionExecuteResult{
 		Toast: wf.Toast, ToastTone: wf.ToastTone,
 		InvokeAI: &godeplugin.InvokeAISpec{
-			Prompt:      wf.OpenWorkflowDialog.Prompt,
+			Prompt:      prompt,
 			Attachments: wf.OpenWorkflowDialog.Attachments,
 			AutoSend:    false,
 		},
@@ -410,7 +470,6 @@ func (p *AtlassianPlugin) buildConfluenceInvokeAI(ctx context.Context, cl *Cloud
 	if err != nil {
 		return godeplugin.ActionExecuteResult{}, err
 	}
-	body := truncateRunes(doc.MarkdownBody, 16000)
 	return godeplugin.ActionExecuteResult{
 		InvokeAI: &godeplugin.InvokeAISpec{
 			Prompt: confluencePrompt,
@@ -419,7 +478,7 @@ func (p *AtlassianPlugin) buildConfluenceInvokeAI(ctx context.Context, cl *Cloud
 					Kind:     "confluence_doc",
 					Label:    "Confluence: " + doc.Title,
 					URI:      doc.URI,
-					Content:  fmt.Sprintf("# %s\nURL: %s\n\n%s", doc.Title, doc.ExternalURL, body),
+					Content:  formatConfluenceAttachmentContent(doc, pageID),
 					Selected: true,
 				},
 			},
@@ -478,11 +537,7 @@ func trimPrefixKey(title, key string) string {
 
 func suggestBranch(key, title string) string {
 	k := strings.Trim(branchSlugRe.ReplaceAllString(strings.TrimSpace(key), "-"), "-")
-	slug := strings.ToLower(strings.TrimSpace(title))
-	slug = strings.Trim(branchSlugRe.ReplaceAllString(slug, "-"), "-")
-	if len(slug) > 36 {
-		slug = strings.TrimRight(slug[:36], "-")
-	}
+	slug := branchWords(title, "-", 36)
 	switch {
 	case k != "" && slug != "":
 		return "feat/" + k + "-" + slug
@@ -491,4 +546,98 @@ func suggestBranch(key, title string) string {
 	default:
 		return "feat/atlassian-task"
 	}
+}
+
+func branchWords(title, sep string, maxLen int) string {
+	s := strings.ToLower(strings.TrimSpace(title))
+	s = strings.Trim(branchSlugRe.ReplaceAllString(s, sep), sep)
+	if maxLen > 0 && len(s) > maxLen {
+		s = strings.TrimRight(s[:maxLen], sep)
+	}
+	return s
+}
+
+func (p *AtlassianPlugin) resolveCopyBranchName(ctx context.Context, key, title string) (string, error) {
+	p.mu.RLock()
+	tmpl := strings.TrimSpace(p.branchTemplate)
+	cl := p.client
+	p.mu.RUnlock()
+	if tmpl == "" {
+		return suggestBranch(key, title), nil
+	}
+	var isSubtask bool
+	var parentKey, parentSummary string
+	var parentIsStory bool
+	if cl != nil {
+		if det, fresh := cl.jiraCache.getDetail(key, time.Now()); fresh != cacheMiss && det != nil {
+			isSubtask = det.IsSubtask
+			if title == "" {
+				title = det.Summary
+			}
+			if det.Parent != nil {
+				parentKey = strings.ToUpper(strings.TrimSpace(det.Parent.Key))
+				parentSummary = strings.TrimSpace(det.Parent.Summary)
+				parentIsStory = det.Parent.IsStory
+			}
+		} else if strings.Contains(tmpl, "{primary}") && cl.Configured() && jiraKeyExactRe.MatchString(strings.ToUpper(strings.TrimSpace(key))) {
+			fCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			iss, err := cl.GetJiraIssue(fCtx, strings.ToUpper(strings.TrimSpace(key)))
+			cancel()
+			if err == nil {
+				isSubtask = iss.Fields.IssueType.Subtask
+				if title == "" {
+					title = iss.Fields.Summary
+				}
+				if iss.Fields.Parent != nil {
+					parentKey = strings.ToUpper(strings.TrimSpace(iss.Fields.Parent.Key))
+					parentSummary = strings.TrimSpace(iss.Fields.Parent.Fields.Summary)
+					parentIsStory = isStoryIssueType(iss.Fields.Parent.Fields.IssueType)
+				}
+			}
+		}
+	}
+	return formatBranchFromTemplate(tmpl, key, title, isSubtask, parentKey, parentSummary, parentIsStory)
+}
+
+func formatBranchFromTemplate(tmpl, key, title string, isSubtask bool, parentKey, parentTitle string, parentIsStory bool) (string, error) {
+	tmpl = strings.TrimSpace(tmpl)
+	if tmpl == "" {
+		return suggestBranch(key, title), nil
+	}
+	cleanKey := strings.ToUpper(strings.TrimSpace(key))
+	if cleanKey == "" {
+		return "", fmt.Errorf("未找到有效的 Jira 工单号")
+	}
+	primary := cleanKey
+	if strings.Contains(tmpl, "{primary}") && isSubtask {
+		if !parentIsStory || !jiraKeyExactRe.MatchString(strings.ToUpper(strings.TrimSpace(parentKey))) {
+			return "", fmt.Errorf("子任务 %s 未找到已验证的父 Story，未生成分支名（避免误用子任务单号）", cleanKey)
+		}
+		primary = strings.ToUpper(strings.TrimSpace(parentKey))
+	}
+	topicSource := title
+	if isSubtask && parentIsStory && strings.TrimSpace(parentTitle) != "" {
+		topicSource = parentTitle
+	}
+	topic := branchWords(topicSource, "_", 36)
+	slug := branchWords(title, "-", 36)
+
+	replacer := strings.NewReplacer(
+		"{primary}", primary,
+		"{key}", cleanKey,
+		"{topic}", topic,
+		"{slug}", slug,
+	)
+	out := replacer.Replace(tmpl)
+	// Clean empty separator leftovers when topic/slug is empty (e.g. Chinese-only title).
+	for _, dup := range []string{"__", "--", "//"} {
+		for strings.Contains(out, dup) {
+			out = strings.ReplaceAll(out, dup, dup[:1])
+		}
+	}
+	out = strings.Trim(out, "_-/ ")
+	if out == "" {
+		return suggestBranch(cleanKey, title), nil
+	}
+	return out, nil
 }
