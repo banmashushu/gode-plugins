@@ -70,7 +70,7 @@ jobs:
     name: Build host and independent plugins
     if: github.event_name != 'pull_request'
     needs: contract
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
