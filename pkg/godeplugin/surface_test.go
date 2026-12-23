@@ -117,6 +117,22 @@ func TestValidateClosableTabs(t *testing.T) {
 	if err := ValidateEvent(validRoot, EventRequest{NodeID: "open_tabs", Type: "tabs.close", Payload: json.RawMessage(`{"id":"b"}`)}, true); err == nil {
 		t.Fatal("read-only mode allowed tabs.close")
 	}
+	nonClosable := &Node{
+		ID:   "root",
+		Type: "column",
+		Children: []Node{{
+			ID:     "open_tabs",
+			Type:   "tabs",
+			Events: []string{"select", "tabs.close"},
+			Props: NodeProps{
+				Selected: "a",
+				Items:    []Option{{ID: "a", Title: "First"}},
+			},
+		}},
+	}
+	if err := ValidateEvent(nonClosable, EventRequest{NodeID: "open_tabs", Type: "tabs.close", Payload: json.RawMessage(`{"id":"a"}`)}, false); err == nil {
+		t.Fatal("non-closable tabs allowed tabs.close")
+	}
 	badSelect := &Node{
 		ID:   "root",
 		Type: "column",
